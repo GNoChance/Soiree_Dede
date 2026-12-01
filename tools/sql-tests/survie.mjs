@@ -202,6 +202,18 @@ const gone = (pid) => db.query(`delete from public.soiree_players where soiree_i
   ok('départ en attente : forfait, adversaire vainqueur', m.how === 'forfeit' && m.winner === o && m.loser === x, JSON.stringify(m))
   await back(x)
 }
+// départ pendant une partie liée, puis annulation / première nulle : forfait (pas de blocage)
+for (const mode of ['abort', 'tie']) {
+  const sv0 = await mk(); const { a, b } = cm(sv0)
+  const m1 = await newMatch([a, b])
+  const x = a === P[0] ? b : a, o = x === a ? b : a
+  await gone(x)
+  if (mode === 'tie') await rows(m1, [[a, 1, 4, false], [b, 1, 4, false]])
+  await fin(m1)
+  const m = (await get(sv0.id)).rounds[0].matches[0]
+  ok(`départ en partie liée puis ${mode} : forfait, adversaire vainqueur`, m.how === 'forfeit' && m.winner === o && m.loser === x, JSON.stringify(m))
+  await back(x)
+}
 // absent à la construction d'un tour : éliminé (forfait), jamais apparié
 {
   const sv0 = await mk([P[0], P[1], P[2], P[3], P[4]])

@@ -400,15 +400,19 @@ begin
                               v_mt || jsonb_build_object('match_id', null, 'game_id', null, 'replay_game', null)),
            updated_at = now()
      where id = v.id;
+    perform public._survie_settle(v.id);
     return new;
   end if;
 
+  -- un seul combattant a une ligne de résultat : c'est lui qui gagne
   if v_ha and not v_hb then v_w := v_a;
   elsif v_hb and not v_ha then v_w := v_b;
   elsif ra.won and not rb.won then v_w := v_a;
   elsif rb.won and not ra.won then v_w := v_b;
-  elsif ra.placement <> rb.placement then v_w := case when ra.placement < rb.placement then v_a else v_b end;
-  elsif ra.points <> rb.points then v_w := case when ra.points > rb.points then v_a else v_b end;
+  elsif ra.placement is distinct from rb.placement then
+    v_w := case when coalesce(ra.placement, 2147483647) < coalesce(rb.placement, 2147483647) then v_a else v_b end;
+  elsif ra.points is distinct from rb.points then
+    v_w := case when coalesce(ra.points, 0) > coalesce(rb.points, 0) then v_a else v_b end;
   end if;
 
   if v_w is not null then
@@ -430,6 +434,7 @@ begin
                               v_mt || jsonb_build_object('draws', v_draws, 'replay_game', v_mt ->> 'game_id', 'match_id', null)),
            updated_at = now()
      where id = v.id;
+    perform public._survie_settle(v.id);
   end if;
   return new;
 end $$;
