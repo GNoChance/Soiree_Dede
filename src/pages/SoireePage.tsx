@@ -41,6 +41,11 @@ import { ReveillonLauncher } from '@/features/reveillon/ReveillonLauncher'
 import { ReveillonStage } from '@/features/reveillon/ReveillonStage'
 import { StylePicker } from '@/features/soiree/programme/StylePicker'
 import { ProgrammeCard } from '@/features/soiree/programme/ProgrammeCard'
+import { SurvieCard } from '@/features/soiree/survie/SurvieCard'
+import { SurvieCrowning } from '@/features/soiree/survie/SurvieCrowning'
+import { SurviePoster } from '@/features/soiree/survie/SurviePoster'
+import { SurvieStarter } from '@/features/soiree/survie/SurvieStarter'
+import { useSurvieSalon } from '@/features/soiree/survie/useSurvieSalon'
 import { VoteLayer } from '@/features/soiree/programme/VoteWatcher'
 import { openGameVote, stopGameVotes, useLatestGameVote } from '@/features/soiree/programme/api'
 import { serverNow } from '@/features/soiree/useServerClock'
@@ -74,7 +79,7 @@ export function SoireePage() {
   /** Roue des jeux : dernier tirage reçu (tous les téléphones) + demande de lancement (hôte). */
   const [wheel, setWheel] = useState<WheelSpin | null>(null)
   const lastSpinId = useRef(0)
-  const [launchReq, setLaunchReq] = useState<{ id: string; n: number } | null>(null)
+  const [launchReq, setLaunchReq] = useState<{ id: string; n: number; players?: string[] } | null>(null)
   const [kickTarget, setKickTarget] = useState<string | null>(null)
   const initialMatchId = useRef<string | null | undefined>(undefined)
   /** Hauteur de la barre de lancement fixée de l'hôte (0 = pas de barre). */
@@ -122,10 +127,17 @@ export function SoireePage() {
     }
   }, [id, match?.id, match?.status])
   const playedIds = useMemo(() => [...new Set((soireeMatches ?? []).filter((m) => !m.aborted).map((m) => m.game_id))], [soireeMatches])
-  const programmeActive = Boolean(vote && !vote.stopped_at)
+  // Mode Survie : sa carte, son vote (style 'survie') et son lancement sont à part du programme.
+  const [starterOpen, setStarterOpen] = useState(false)
+  const sv = useSurvieSalon(id ?? null, keepVote)
+  const survieVote = vote?.style === 'survie'
+  const programmeActive = Boolean(vote && !survieVote && !vote.stopped_at)
   // Gagnant en attente : dernier vote clos avec gagnant, pas arrêté, et aucune partie de la soirée créée depuis.
+  // Un vote Survie n'est valable que si la Survie tourne encore et que son match attend (pas de partie liée).
   const pendingWinner =
-    vote && vote.status === 'closed' && vote.winner && !vote.stopped_at && soireeMatches && !match && !launching && !soireeMatches.some((m) => m.created_at >= vote.created_at) ? vote.winner : null
+    vote && vote.status === 'closed' && vote.winner && !vote.stopped_at && soireeMatches && !match && !launching && !soireeMatches.some((m) => m.created_at >= vote.created_at) && (!survieVote || (sv.cur && !sv.cur.match_id))
+      ? vote.winner
+      : null
   const canLaunch = isHost && !scenario && !match && !launching
   /** Demande de lancement du gagnant (HostPanel) ; la marque sessionStorage n'est écrite que si la demande part vraiment. */
   const launchWinner = (winner: string, voteIdNum: number, force: boolean) => {
@@ -142,7 +154,7 @@ export function SoireePage() {
     } catch {
       /* ignoré */
     }
-    setLaunchReq({ id: winner, n: Date.now() })
+    setLaunchReq({ id: winner, n: Date.now(), players: survieVote && sv.cur ? [sv.cur.a, sv.cur.b] : undefined })
   }
   // Lancement auto seulement pour un vote vu s'ouvrir dans cette session (sinon bouton dans la carte).
   const seenOpenVotes = useRef(new Set<number>())
@@ -314,7 +326,22 @@ export function SoireePage() {
         <ChallengeLaunchCard soireeId={soiree.id} isHost={isHost} meId={meId} byId={byId} busy={Boolean(match) || Boolean(launching)} onStarted={(matchId, game) => setLaunching((l) => l ?? { id: matchId, game })} />
       )}
 
-      {!scenario && programmeActive && vote && !match && !launching && (
+      {!scenario && sv.survie && (
+        <SurvieCard
+          survie={sv.survie}
+          byId={byId}
+          meId={meId}
+          isHost={isHost}
+          busy={sv.busy || Boolean(match) || Boolean(launching)}
+          pendingWinner={survieVote ? pendingWinner : null}
+          onLaunchWinner={() => pendingWinner && vote && launchWinner(pendingWinner, vote.id, true)}
+          onNext={() => void sv.next()}
+          onStop={() => void sv.stop()}
+          onRelaunch={() => sv.cur?.replay_game && canLaunch && setLaunchReq({ id: sv.cur.replay_game, n: Date.now(), players: [sv.cur.a, sv.cur.b] })}
+        />
+      )}
+
+      {!scenario && !sv.running && programmeActive && vote && !match && !launching && (
         <ProgrammeCard
           vote={vote}
           isHost={isHost}
@@ -324,7 +351,7 @@ export function SoireePage() {
           pendingWinner={pendingWinner}
           pronosOpen={Boolean(pendingWinner) && pronosTop.round?.game_id === pendingWinner}
           onLaunchWinner={() => pendingWinner && launchWinner(pendingWinner, vote.id, true)}
-          onNext={() => vote.style !== 'survie' && void startVote(vote.style)}
+          onNext={() => void startVote(vote.style as ProgrammeStyle)}
           onChangeStyle={() => setPickerOpen(true)}
           onStop={() => void stopProgramme()}
         />
@@ -354,6 +381,8 @@ export function SoireePage() {
             launchReq={launchReq}
             hostName={playerOrPlaceholder(byId, soiree.host_id).nickname}
             onProgramme={() => setPickerOpen(true)}
+            onSurvie={() => setStarterOpen(true)}
+            survieRunning={sv.running}
             preset={preset}
             onSpin={async (ids) => {
               const { spin, error } = await spinWheel(soiree.id, ids)
@@ -393,7 +422,21 @@ export function SoireePage() {
         />
       )}
       {isHost && <StylePicker open={pickerOpen} onClose={() => setPickerOpen(false)} onPick={(st) => void startVote(st)} disabledReason={styleDisabledReason} />}
-      {!launching && !ended && !match && <VoteLayer vote={vote} onVote={keepVote} launched={Boolean(vote && soireeMatches?.some((m) => m.created_at >= vote.created_at))} meId={meId} isHost={isHost} hostName={playerOrPlaceholder(byId, soiree.host_id).nickname} playerIds={playerIds} players={byId} />}
+      {isHost && (
+        <SurvieStarter
+          open={starterOpen}
+          onClose={() => setStarterOpen(false)}
+          playerIds={playerIds}
+          byId={byId}
+          meId={meId}
+          onStart={async (ids) => {
+            await sv.start(ids)
+            setStarterOpen(false)
+          }}
+        />
+      )}
+      {sv.crowningOpen && sv.survie && <SurvieCrowning survie={sv.survie} byId={byId} meId={meId} onClose={sv.closeCrowning} />}
+      {!launching && !ended && !match && <VoteLayer intro={survieVote && sv.survie ? <SurviePoster survie={sv.survie} byId={byId} /> : undefined} vote={vote} onVote={keepVote} launched={Boolean(vote && soireeMatches?.some((m) => m.created_at >= vote.created_at))} meId={meId} isHost={isHost} hostName={playerOrPlaceholder(byId, soiree.host_id).nickname} playerIds={playerIds} players={byId} />}
       {wheel && !launching && !ended && (
         <GameWheel
           spin={wheel}
@@ -656,7 +699,7 @@ function WaitingCard({ hostName, meSlug }: { hostName: string; meSlug?: string }
 
 const LAST_GAME_KEY = 'dede:last-game'
 
-function HostPanel({ soireeId, playerIds, byId, meId, busy, launchReq, hostName, onProgramme, preset, onSpin, idleDeadline, onBarHeight, onStarted }: { hostName: string; onProgramme: () => void; preset?: LauncherPreset; launchReq: { id: string; n: number } | null; onSpin: (gameIds: string[]) => Promise<void>; soireeId: string; playerIds: string[]; byId: ReturnType<typeof usePlayers>['byId']; meId: string; busy: boolean; idleDeadline: string | null; onBarHeight: (h: number) => void; onStarted: (matchId: string, game: string) => void }) {
+function HostPanel({ soireeId, playerIds, byId, meId, busy, launchReq, hostName, onProgramme, onSurvie, survieRunning, preset, onSpin, idleDeadline, onBarHeight, onStarted }: { hostName: string; onProgramme: () => void; onSurvie: () => void; survieRunning: boolean; preset?: LauncherPreset; launchReq: { id: string; n: number; players?: string[] } | null; onSpin: (gameIds: string[]) => Promise<void>; soireeId: string; playerIds: string[]; byId: ReturnType<typeof usePlayers>['byId']; meId: string; busy: boolean; idleDeadline: string | null; onBarHeight: (h: number) => void; onStarted: (matchId: string, game: string) => void }) {
   // Hauteur réelle de la barre fixée (police agrandie, compte à rebours, message d'erreur…).
   const barRef = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -776,6 +819,7 @@ function HostPanel({ soireeId, playerIds, byId, meId, busy, launchReq, hostName,
   )
 
   // « Lancer ce jeu » depuis la roue : on sélectionne le jeu puis on ouvre les pronostics au rendu suivant.
+  const survieExcl = useRef(false)
   const [pendingStart, setPendingStart] = useState<string | null>(null)
   const beginRef = useRef(beginPronos)
   useEffect(() => {
@@ -783,8 +827,19 @@ function HostPanel({ soireeId, playerIds, byId, meId, busy, launchReq, hostName,
   })
   useEffect(() => {
     if (!launchReq) return
+    // Survie : seuls les 2 combattants jouent (les autres présents sont exclus) ; sinon on lève une exclusion posée par une Survie.
+    if (launchReq.players) {
+      const fighters = new Set(launchReq.players)
+      setExcluded(new Set(playerIds.filter((id) => !fighters.has(id))))
+      survieExcl.current = true
+    } else if (survieExcl.current) {
+      setExcluded(new Set())
+      survieExcl.current = false
+    }
     setGameId(launchReq.id)
     setPendingStart(launchReq.id)
+    // Ne réagit qu'à une nouvelle demande de lancement, pas aux changements de joueurs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [launchReq])
   useEffect(() => {
     if (!pendingStart || gameId !== pendingStart) return
@@ -817,13 +872,22 @@ function HostPanel({ soireeId, playerIds, byId, meId, busy, launchReq, hostName,
     <section className="flex flex-col gap-4">
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-2xl">On joue à quoi ?</h2>
-        <Button size="sm" variant="secondary" loading={spinning} disabled={busy} onClick={() => void spin()}>
-          🎡 Roue
-        </Button>
+        {!survieRunning && (
+          <Button size="sm" variant="secondary" loading={spinning} disabled={busy} onClick={() => void spin()}>
+            🎡 Roue
+          </Button>
+        )}
       </div>
-      <Button variant="secondary" fullWidth disabled={busy} onClick={onProgramme}>
-        🎩 La soirée de {hostName}
-      </Button>
+      {!survieRunning && (
+        <>
+          <Button variant="secondary" fullWidth disabled={busy} onClick={onProgramme}>
+            🎩 La soirée de {hostName}
+          </Button>
+          <Button variant="secondary" fullWidth disabled={busy} onClick={onSurvie}>
+            ⚔️ Mode Survie
+          </Button>
+        </>
+      )}
       {/* Carrousel horizontal compact : la page reste courte même avec beaucoup de jeux. */}
       <div className="-mx-4 overflow-x-auto px-4 pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         <div className="flex w-max gap-2.5">

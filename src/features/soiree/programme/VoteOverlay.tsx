@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { motion, useReducedMotion } from 'framer-motion'
 import { Button } from '@/components/ui/Button'
@@ -30,7 +30,7 @@ function tiedGames(vote: GameVote, playerIds: string[]): string[] {
  * Carte de vote plein écran : la bande choisit le prochain jeu parmi les candidats.
  * Tout vient du serveur (`vote`) ; ici seulement l'affichage et les actions.
  */
-export function VoteOverlay({ vote, meId, isHost, hostName, playerIds, players, onClose, onVote, onGoSalon }: { onVote?: (v: GameVote) => void; onGoSalon?: () => void; vote: GameVote; meId: string; isHost: boolean; hostName: string; playerIds: string[]; players: Record<string, PlayerInfo>; onClose: () => void }) {
+export function VoteOverlay({ vote, meId, isHost, hostName, playerIds, players, onClose, onVote, onGoSalon, intro }: { intro?: ReactNode; onVote?: (v: GameVote) => void; onGoSalon?: () => void; vote: GameVote; meId: string; isHost: boolean; hostName: string; playerIds: string[]; players: Record<string, PlayerInfo>; onClose: () => void }) {
   const reduce = useReducedMotion()
   const meta = styleMeta(vote.style)
   const left = useCountdown(vote.status === 'closed' ? null : vote.deadline)
@@ -115,6 +115,7 @@ export function VoteOverlay({ vote, meId, isHost, hostName, playerIds, players, 
           </motion.div>
         ) : (
           <>
+            {intro}
             <h2 className="text-center font-display text-2xl leading-tight font-extrabold text-white drop-shadow-[3px_3px_0_var(--ink)]">
               {meta.emoji} Soirée {meta.label} — Qu’est-ce qu’on joue ?
             </h2>

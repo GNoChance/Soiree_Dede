@@ -1,4 +1,6 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useRef, useState, type ReactNode } from 'react'
+import { useSurvie } from '@/features/soiree/survie/api'
+import { SurviePoster } from '@/features/soiree/survie/SurviePoster'
 import { useLocation, useNavigate } from 'react-router'
 import { serverNow } from '@/features/soiree/useServerClock'
 import { useSession } from '@/store/session'
@@ -37,11 +39,17 @@ function SoireeVote({ soiree, meId }: { soiree: ActiveSoireeJson; meId: string }
   const inSalon = useActiveSoireesStore((s) => s.viewing?.soireeId === soiree.id && s.viewing.kind === 'salon')
   if (inSalon) return null
   const isHost = soiree.host_id === meId
-  return <VoteLayer vote={vote} onVote={keep} onGoSalon={isHost ? () => navigate(`/soiree/${soiree.id}`) : undefined} meId={meId} isHost={isHost} hostName={soiree.host?.nickname ?? 'L’hôte'} playerIds={soiree.player_ids} players={byId} />
+  return <VoteLayer vote={vote} intro={vote?.style === 'survie' ? <LiveSurviePoster soireeId={soiree.id} byId={byId} /> : undefined} onVote={keep} onGoSalon={isHost ? () => navigate(`/soiree/${soiree.id}`) : undefined} meId={meId} isHost={isHost} hostName={soiree.host?.nickname ?? 'L’hôte'} playerIds={soiree.player_ids} players={byId} />
 }
 
 /** Carte de vote d'une soirée (ouverte, ou annonce d'un vote vu ouvert puis clos) ; masquée une fois fermée par l'utilisateur. */
-export function VoteLayer({ vote, launched, ...rest }: { vote: GameVote | null; launched?: boolean; onVote?: (v: GameVote) => void; onGoSalon?: () => void; meId: string; isHost: boolean; hostName: string; playerIds: string[]; players: Record<string, PlayerInfo> }) {
+/** Affiche du match Survie (lit la Survie en direct) : seulement monté pour un vote de style 'survie'. */
+function LiveSurviePoster({ soireeId, byId }: { soireeId: string; byId: Record<string, PlayerInfo> }) {
+  const { survie } = useSurvie(soireeId)
+  return survie ? <SurviePoster survie={survie} byId={byId} /> : null
+}
+
+export function VoteLayer({ vote, launched, ...rest }: { vote: GameVote | null; launched?: boolean; intro?: ReactNode; onVote?: (v: GameVote) => void; onGoSalon?: () => void; meId: string; isHost: boolean; hostName: string; playerIds: string[]; players: Record<string, PlayerInfo> }) {
   // Votes vus ouverts pendant cette session : seule leur clôture déclenche l'annonce (pas un vieux vote après rechargement).
   const seenOpen = useRef(new Set<number>())
   const [dismissed, setDismissed] = useState<number | null>(null)
