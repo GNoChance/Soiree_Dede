@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useResync } from '@/features/soiree/hooks'
 import { loose } from '@/features/soiree/hostTools'
-import type { ProgrammeStyle } from './styles'
+import type { VoteStyle } from './styles'
 
 /** Vote du prochain jeu (supabase/features/soiree-votes.sql). */
 export interface GameVote {
   id: number
   soiree_id: string
-  style: ProgrammeStyle
+  style: VoteStyle
   game_ids: string[]
   votes: Record<string, string>
   deadline: string
@@ -19,7 +19,7 @@ export interface GameVote {
 
 const wrap = (r: { data: unknown; error: unknown }) => ({ vote: r.error ? null : (r.data as GameVote | null), error: r.error as { message: string } | null })
 
-export const openGameVote = async (soireeId: string, style: ProgrammeStyle, gameIds: string[]) =>
+export const openGameVote = async (soireeId: string, style: VoteStyle, gameIds: string[]) =>
   wrap(await loose.rpc('open_game_vote', { p_soiree_id: soireeId, p_style: style, p_game_ids: gameIds }))
 export const castGameVote = async (voteId: number, gameId: string) => wrap(await loose.rpc('cast_game_vote', { p_vote_id: voteId, p_game_id: gameId }))
 export const closeGameVote = async (voteId: number) => wrap(await loose.rpc('close_game_vote', { p_vote_id: voteId }))

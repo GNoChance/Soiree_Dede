@@ -22,6 +22,7 @@ export const definition = makeDuelGame({
   minPlayers: 2,
   maxPlayers: 9,
   styles: ['duels'],
+  survie: true,
   rules:
     'Duel à deux, chacun son tour : ❌ commence. Classique : aligne 3 symboles sur la grille 3×3. Géant : aligne-en 5 sur une grille 10×10. Ultime : 9 petits morpions dans un grand, ta case envoie l’adversaire dans le petit morpion correspondant ; gagne-en 3 alignés ! 30 s par coup. Les autres regardent et parient sur le vainqueur !',
   Play,

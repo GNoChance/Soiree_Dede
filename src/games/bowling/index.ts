@@ -16,6 +16,7 @@ export const definition: GameDefinition = {
   minPlayers: 2,
   maxPlayers: 9,
   styles: ['famille'],
+  survie: true,
   rules:
     'Chacun joue sa partie sur son téléphone, en même temps. Glisse vers le haut pour lancer (plus vite = plus fort, une courbe = de l’effet), glisse la boule sur le côté pour te placer. Règles officielles : strike, spare, bonus à la dernière frame.',
   Play,

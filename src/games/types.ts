@@ -103,6 +103,8 @@ export interface GameDefinition {
   maxPlayers: number
   /** Styles de soirée où ce jeu est proposé au vote (« tout » = tous, jamais stocké). */
   styles?: GameStyle[]
+  /** Éligible au Mode Survie (duel à 2 joueurs avec un vainqueur net). */
+  survie?: boolean
   /** Règles en 2-3 phrases (salon). */
   rules?: string
   Play: ComponentType<GamePlayProps>

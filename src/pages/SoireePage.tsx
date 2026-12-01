@@ -324,7 +324,7 @@ export function SoireePage() {
           pendingWinner={pendingWinner}
           pronosOpen={Boolean(pendingWinner) && pronosTop.round?.game_id === pendingWinner}
           onLaunchWinner={() => pendingWinner && launchWinner(pendingWinner, vote.id, true)}
-          onNext={() => void startVote(vote.style)}
+          onNext={() => vote.style !== 'survie' && void startVote(vote.style)}
           onChangeStyle={() => setPickerOpen(true)}
           onStop={() => void stopProgramme()}
         />

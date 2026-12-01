@@ -16,6 +16,7 @@ export const definition: GameDefinition = {
   minPlayers: 2,
   maxPlayers: 9,
   styles: ['famille'],
+  survie: true,
   rules:
     'Pose une carte de la même couleur ou du même symbole, sinon pioche. Les +2 et +4 se cumulent ! Crie « Dernière carte ! » quand il ne t’en reste qu’une, sinon gare à la dénonciation. Le dernier joueur avec des cartes perd.',
   Play,

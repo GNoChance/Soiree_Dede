@@ -17,6 +17,7 @@ export const definition: GameDefinition = {
   minPlayers: 2,
   maxPlayers: 9,
   styles: ['culture'],
+  survie: true,
   rules: 'Chacun son tour, pose ton téléphone sur ton front, écran vers les autres : ils te font deviner la carte à l’oral. Incline vers le bas si tu as trouvé, vers le haut pour passer. Un maximum de cartes avant la fin du chrono !',
   Play,
   Options: QuiSuisJeOptions,

@@ -16,6 +16,7 @@ export const definition: GameDefinition = {
   minPlayers: 2,
   maxPlayers: 9,
   styles: ['culture'],
+  survie: true,
   rules:
     'Une question, un chrono : tape ta réponse (autant d’essais que tu veux, les petites fautes passent) ou choisis-la en QCM (un seul essai). Plus tu es rapide, plus tu marques, +20 pour le premier !',
   Play,

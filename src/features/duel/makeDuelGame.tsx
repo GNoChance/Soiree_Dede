@@ -28,6 +28,7 @@ export interface DuelGameConfig {
   minPlayers?: number
   maxPlayers?: number
   styles?: GameStyle[]
+  survie?: boolean
   Play: ComponentType<GamePlayProps>
   Summary?: ComponentType<GameSummaryProps>
   BoardOptions?: ComponentType<DuelBoardOptionsProps>
@@ -58,6 +59,7 @@ export function makeDuelGame(cfg: DuelGameConfig): GameDefinition {
     maxPlayers: cfg.maxPlayers ?? 9,
     rules: cfg.rules,
     styles: cfg.styles,
+    survie: cfg.survie,
     Play: cfg.Play,
     Options,
     Summary: cfg.Summary ?? DefaultSummary,

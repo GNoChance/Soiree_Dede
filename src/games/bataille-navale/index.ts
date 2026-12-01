@@ -20,6 +20,7 @@ export const definition = makeDuelGame({
   minPlayers: 2,
   maxPlayers: 9,
   styles: ['duels'],
+  survie: true,
   rules:
     'Duel à deux sur une grille de 10 × 10. En 60 s, place ta flotte en secret (5 bateaux : mélange 🎲 ou glisse-les, touche pour pivoter). Puis tirez chacun votre tour : « À l’eau » = main à l’adversaire, « Touché ! » ou « Coulé ! » = tu rejoues. Le premier qui coule toute la flotte adverse gagne. 30 s par tir. Les autres regardent les deux grilles et parient !',
   Play,

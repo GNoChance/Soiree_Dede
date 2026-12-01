@@ -16,6 +16,7 @@ export const definition: GameDefinition = {
   minPlayers: 2,
   maxPlayers: 9,
   styles: ['culture'],
+  survie: true,
   rules:
     'Une question, un nombre à deviner : chacun tape son estimation en secret. Le plus proche marque 3 points, le 2e 2 points, le 3e 1 point — et +5 en bonus pour une réponse pile exacte !',
   Play,

@@ -1,6 +1,8 @@
 import type { GameDefinition, GameStyle } from '@/games/types'
 
 export type ProgrammeStyle = GameStyle | 'tout'
+/** Style d'un vote : un style de programme, ou 'survie' (Mode Survie). */
+export type VoteStyle = ProgrammeStyle | 'survie'
 
 export const PROGRAMME_STYLES: { id: ProgrammeStyle; emoji: string; label: string }[] = [
   { id: 'culture', emoji: '🧠', label: 'Culture' },
@@ -10,7 +12,10 @@ export const PROGRAMME_STYLES: { id: ProgrammeStyle; emoji: string; label: strin
   { id: 'tout', emoji: '🎲', label: 'Un peu de tout' },
 ]
 
+const SURVIE_META = { id: 'survie' as const, emoji: '⚔️', label: 'Survie' }
+
 export function styleMeta(id: string) {
+  if (id === 'survie') return SURVIE_META
   return PROGRAMME_STYLES.find((s) => s.id === id) ?? PROGRAMME_STYLES[PROGRAMME_STYLES.length - 1]
 }
 
