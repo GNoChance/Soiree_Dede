@@ -117,7 +117,7 @@ export function VoteOverlay({ vote, meId, isHost, hostName, playerIds, players, 
           <>
             {intro}
             <h2 className="text-center font-display text-2xl leading-tight font-extrabold text-white drop-shadow-[3px_3px_0_var(--ink)]">
-              {meta.emoji} Soirée {meta.label} — Qu’est-ce qu’on joue ?
+              {vote.style === 'survie' ? '⚔️ Mode Survie — Quel jeu pour ce match ?' : `${meta.emoji} Soirée ${meta.label} — Qu’est-ce qu’on joue ?`}
             </h2>
             {vote.status === 'tie' && (
               <p className="text-center font-display text-lg font-extrabold text-white drop-shadow-[2px_2px_0_var(--ink)]">{isHost ? 'Égalité ! À toi de trancher' : `Égalité ! ${hostName} tranche…`}</p>

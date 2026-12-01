@@ -775,6 +775,7 @@ function HostPanel({ soireeId, playerIds, byId, meId, busy, launchReq, hostName,
       pronosOpenRef.current = false
       saveLaunch(data as string, { gameId: game.id, options, playerIds: playing })
       onStarted(data as string, game.id)
+      clearSurvieLaunch()
     } catch (e) {
       toastError(e)
     } finally {
@@ -820,14 +821,25 @@ function HostPanel({ soireeId, playerIds, byId, meId, busy, launchReq, hostName,
   )
 
   // « Lancer ce jeu » depuis la roue : on sélectionne le jeu puis on ouvre les pronostics au rendu suivant.
+  // Réglages posés par un lancement Survie (exclus + mode duel forcé) : levés dès le lancement abouti ou l'arrêt de la Survie.
   const survieExcl = useRef(false)
-  // La Survie ne tourne plus : on lève les exclusions qu'elle a posées.
+  const survieOptGame = useRef<string | null>(null)
+  const clearSurvieLaunch = useCallback(() => {
+    if (!survieExcl.current) return
+    survieExcl.current = false
+    setExcluded(new Set())
+    const g = survieOptGame.current
+    survieOptGame.current = null
+    if (g)
+      setOptionsByGame((o) => {
+        const c = { ...o }
+        delete c[g]
+        return c
+      })
+  }, [])
   useEffect(() => {
-    if (!survieRunning && survieExcl.current) {
-      survieExcl.current = false
-      setExcluded(new Set())
-    }
-  }, [survieRunning])
+    if (!survieRunning) clearSurvieLaunch()
+  }, [survieRunning, clearSurvieLaunch])
   const [pendingStart, setPendingStart] = useState<string | null>(null)
   const beginRef = useRef(beginPronos)
   useEffect(() => {
@@ -840,10 +852,13 @@ function HostPanel({ soireeId, playerIds, byId, meId, busy, launchReq, hostName,
       const fighters = new Set(launchReq.players)
       setExcluded(new Set(playerIds.filter((id) => !fighters.has(id))))
       survieExcl.current = true
-    } else if (survieExcl.current) {
-      setExcluded(new Set())
-      survieExcl.current = false
-    }
+      // Jeux de duel : le mode par défaut (roi de la table) donnerait des nuls à 2 ; on force un duel en une manche.
+      const g = getGame(launchReq.id)
+      if (g?.defaultOptions && 'mode' in g.defaultOptions) {
+        survieOptGame.current = g.id
+        setOptionsByGame((o) => ({ ...o, [g.id]: { ...g.defaultOptions, mode: 'duel', best_of: 1 } }))
+      }
+    } else clearSurvieLaunch()
     setGameId(launchReq.id)
     setPendingStart(launchReq.id)
     // Ne réagit qu'à une nouvelle demande de lancement, pas aux changements de joueurs.
