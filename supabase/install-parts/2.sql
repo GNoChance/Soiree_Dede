@@ -3618,6 +3618,250 @@ begin
 end $$;
 
 
+-- ===== features\soiree-programme.sql =====
+-- =====================================================================
+-- La soirée de <hôte> : l'hôte choisit un style, la bande vote le prochain jeu.
+-- Table soiree_votes (lecture membres de la soirée, Realtime) + RPC security definer.
+-- Codes d'erreur : not_host, soiree_not_found, soiree_ended, match_in_progress,
+--   vote_in_progress, invalid_style, invalid_vote, vote_not_found, not_in_soiree, vote_closed.
+-- Idempotent.
+-- =====================================================================
+create table if not exists public.soiree_votes (
+  id         bigint generated always as identity primary key,
+  soiree_id  uuid not null references public.soirees(id) on delete cascade,
+  host_id    uuid not null references public.profiles(id) on delete cascade,
+  style      text not null,                       -- style de soirée choisi par l'hôte
+  game_ids   text[] not null,                     -- les 2 à 3 jeux proposés
+  votes      jsonb not null default '{}'::jsonb,  -- {profile_id: game_id}
+  deadline   timestamptz not null,
+  winner     text,                                -- jeu retenu (∈ game_ids) une fois closed
+  status     text not null check (status in ('open', 'tie', 'closed')),
+  stopped_at timestamptz,                         -- posé par stop_game_votes (fin de la soirée à thème)
+  created_at timestamptz not null default now()
+);
+create index if not exists soiree_votes_soiree_idx on public.soiree_votes(soiree_id, id);
+
+alter table public.soiree_votes enable row level security;
+drop policy if exists soiree_votes_select on public.soiree_votes;
+create policy soiree_votes_select on public.soiree_votes for select to authenticated
+  using (public.is_soiree_member(soiree_id));
+revoke all on table public.soiree_votes from anon, authenticated;
+grant select on table public.soiree_votes to authenticated;
+
+do $$
+begin
+  if not exists (select 1 from pg_publication_tables
+                  where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'soiree_votes') then
+    alter publication supabase_realtime add table public.soiree_votes;
+  end if;
+end $$;
+
+-- Représentation JSON d'un vote (ce que renvoient toutes les RPC).
+create or replace function public._game_vote_json(p public.soiree_votes)
+returns jsonb language sql immutable
+set search_path = public, extensions
+as $$
+  select jsonb_build_object(
+    'id', p.id, 'soiree_id', p.soiree_id, 'style', p.style, 'game_ids', to_jsonb(p.game_ids),
+    'votes', p.votes, 'deadline', p.deadline, 'winner', p.winner, 'status', p.status,
+    'stopped_at', p.stopped_at, 'created_at', p.created_at);
+$$;
+
+-- Jeux en tête du décompte (voix des joueurs encore présents seulement) ; '{}' si aucune voix.
+create or replace function public._game_vote_tops(p_id bigint)
+returns text[] language sql stable security definer
+set search_path = public, extensions
+as $$
+  with t as (
+    select e.value as game, count(*) as n
+      from public.soiree_votes v
+      join lateral jsonb_each_text(v.votes) e on true
+      join public.soiree_players sp on sp.soiree_id = v.soiree_id and sp.profile_id::text = e.key
+     where v.id = p_id and e.value = any (v.game_ids)
+     group by e.value)
+  select coalesce(array(select game from t where n = (select max(n) from t) order by game), '{}'::text[]);
+$$;
+
+-- Dépouille un vote (déjà verrouillé par l'appelant).
+-- 0 voix → hasard parmi game_ids ; un seul maximum → gagnant ; sinon égalité (15 s pour trancher).
+create or replace function public._resolve_game_vote(p_id bigint)
+returns void language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v_v    public.soiree_votes%rowtype;
+  v_tops text[] := public._game_vote_tops(p_id);
+begin
+  select * into v_v from public.soiree_votes where id = p_id;
+  if not found then return; end if;
+  if coalesce(array_length(v_tops, 1), 0) = 0 then
+    update public.soiree_votes
+       set winner = v_v.game_ids[1 + floor(random() * array_length(v_v.game_ids, 1))::int], status = 'closed'
+     where id = p_id;
+  elsif array_length(v_tops, 1) = 1 then
+    update public.soiree_votes set winner = v_tops[1], status = 'closed' where id = p_id;
+  else
+    update public.soiree_votes
+       set status = 'tie', winner = null, deadline = now() + interval '15 seconds'
+     where id = p_id;
+  end if;
+end $$;
+
+-- Ouvre un tour de vote (hôte seul). 2 à 3 jeux distincts, 30 s pour voter.
+create or replace function public.open_game_vote(p_soiree_id uuid, p_style text, p_game_ids text[])
+returns jsonb language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v_me  uuid := public._require_profile();
+  v_s   public.soirees%rowtype;
+  v_ids text[];
+  v_row public.soiree_votes%rowtype;
+begin
+  select * into v_s from public.soirees where id = p_soiree_id;
+  if not found then raise exception 'soiree_not_found'; end if;
+  if v_s.host_id <> v_me then raise exception 'not_host'; end if;
+  if v_s.status = 'ended' then raise exception 'soiree_ended'; end if;
+  if exists (select 1 from public.matches m
+              where m.soiree_id = p_soiree_id and m.status in ('lobby', 'playing')) then
+    raise exception 'match_in_progress';
+  end if;
+  if exists (select 1 from public.soiree_votes v
+              where v.soiree_id = p_soiree_id and v.status in ('open', 'tie') and v.stopped_at is null) then
+    raise exception 'vote_in_progress';
+  end if;
+  if p_style is null or p_style not in ('culture', 'famille', 'bluff', 'duels', 'tout') then
+    raise exception 'invalid_style';
+  end if;
+  v_ids := array(select distinct x from unnest(coalesce(p_game_ids, '{}')) x where x ~ '^[a-z0-9_-]{1,40}$');
+  if coalesce(array_length(v_ids, 1), 0) not between 2 and 3
+     or coalesce(array_length(p_game_ids, 1), 0) <> array_length(v_ids, 1) then
+    raise exception 'invalid_vote';
+  end if;
+  insert into public.soiree_votes(soiree_id, host_id, style, game_ids, deadline, status)
+    values (p_soiree_id, v_me, p_style, v_ids, now() + interval '30 seconds', 'open')
+    returning * into v_row;
+  delete from public.soiree_votes where soiree_id = p_soiree_id and id < v_row.id - 19;
+  return public._game_vote_json(v_row);
+end $$;
+
+-- Vote (ou re-vote) d'un joueur de la soirée ; résolution immédiate quand tout le monde a voté.
+create or replace function public.cast_game_vote(p_vote_id bigint, p_game_id text)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v_me uuid := public._require_profile();
+  v_v  public.soiree_votes%rowtype;
+begin
+  select * into v_v from public.soiree_votes where id = p_vote_id for update;
+  if not found then raise exception 'vote_not_found'; end if;
+  if not exists (select 1 from public.soiree_players where soiree_id = v_v.soiree_id and profile_id = v_me) then
+    raise exception 'not_in_soiree';
+  end if;
+  if v_v.status <> 'open' or now() >= v_v.deadline then raise exception 'vote_closed'; end if;
+  if p_game_id is null or not (p_game_id = any (v_v.game_ids)) then raise exception 'invalid_vote'; end if;
+  v_v.votes := v_v.votes || jsonb_build_object(v_me::text, p_game_id);
+  update public.soiree_votes set votes = v_v.votes where id = p_vote_id;
+  if not exists (select 1 from public.soiree_players sp
+                  where sp.soiree_id = v_v.soiree_id and not (v_v.votes ? sp.profile_id::text)) then
+    perform public._resolve_game_vote(p_vote_id);
+  end if;
+  select * into v_v from public.soiree_votes where id = p_vote_id;
+  return public._game_vote_json(v_v);
+end $$;
+
+-- Clôture idempotente (type « tick »), appelable par tout membre.
+create or replace function public.close_game_vote(p_vote_id bigint)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v_me   uuid := public._require_profile();
+  v_v    public.soiree_votes%rowtype;
+  v_tops text[];
+begin
+  select * into v_v from public.soiree_votes where id = p_vote_id for update;
+  if not found then raise exception 'vote_not_found'; end if;
+  if not exists (select 1 from public.soiree_players where soiree_id = v_v.soiree_id and profile_id = v_me) then
+    raise exception 'not_in_soiree';
+  end if;
+  if v_v.status = 'open'
+     and (now() >= v_v.deadline
+          or not exists (select 1 from public.soiree_players sp
+                          where sp.soiree_id = v_v.soiree_id and not (v_v.votes ? sp.profile_id::text))) then
+    perform public._resolve_game_vote(p_vote_id);
+  elsif v_v.status = 'tie' and now() >= v_v.deadline then
+    v_tops := public._game_vote_tops(p_vote_id);
+    -- tous les ex aequo sont partis : hasard parmi les jeux proposés
+    if coalesce(array_length(v_tops, 1), 0) = 0 then v_tops := v_v.game_ids; end if;
+    update public.soiree_votes
+       set winner = v_tops[1 + floor(random() * array_length(v_tops, 1))::int], status = 'closed'
+     where id = p_vote_id;
+  end if;
+  select * into v_v from public.soiree_votes where id = p_vote_id;
+  return public._game_vote_json(v_v);
+end $$;
+
+-- L'hôte tranche une égalité.
+create or replace function public.decide_game_vote(p_vote_id bigint, p_game_id text)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v_me uuid := public._require_profile();
+  v_v  public.soiree_votes%rowtype;
+begin
+  select * into v_v from public.soiree_votes where id = p_vote_id for update;
+  if not found then raise exception 'vote_not_found'; end if;
+  if not exists (select 1 from public.soirees where id = v_v.soiree_id and host_id = v_me) then
+    raise exception 'not_host';
+  end if;
+  if v_v.status <> 'tie' then raise exception 'vote_closed'; end if;
+  if p_game_id is null or not (p_game_id = any (public._game_vote_tops(p_vote_id))) then
+    raise exception 'invalid_vote';
+  end if;
+  update public.soiree_votes set winner = p_game_id, status = 'closed' where id = p_vote_id;
+  select * into v_v from public.soiree_votes where id = p_vote_id;
+  return public._game_vote_json(v_v);
+end $$;
+
+-- Arrête la soirée à thème : ferme les votes en cours et marque le dernier (stopped_at).
+create or replace function public.stop_game_votes(p_soiree_id uuid)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v_me  uuid := public._require_profile();
+  v_s   public.soirees%rowtype;
+  v_row public.soiree_votes%rowtype;
+begin
+  select * into v_s from public.soirees where id = p_soiree_id;
+  if not found then raise exception 'soiree_not_found'; end if;
+  if v_s.host_id <> v_me then raise exception 'not_host'; end if;
+  update public.soiree_votes set status = 'closed', winner = null
+   where soiree_id = p_soiree_id and status in ('open', 'tie');
+  select * into v_row from public.soiree_votes where soiree_id = p_soiree_id order by id desc limit 1;
+  if not found then return null; end if;
+  update public.soiree_votes set stopped_at = now() where id = v_row.id returning * into v_row;
+  return public._game_vote_json(v_row);
+end $$;
+
+revoke all on function public._game_vote_json(public.soiree_votes) from public, anon, authenticated;
+revoke all on function public._game_vote_tops(bigint) from public, anon, authenticated;
+revoke all on function public._resolve_game_vote(bigint) from public, anon, authenticated;
+revoke all on function public.open_game_vote(uuid, text, text[]) from public, anon;
+revoke all on function public.cast_game_vote(bigint, text) from public, anon;
+revoke all on function public.close_game_vote(bigint) from public, anon;
+revoke all on function public.decide_game_vote(bigint, text) from public, anon;
+revoke all on function public.stop_game_votes(uuid) from public, anon;
+grant execute on function public.open_game_vote(uuid, text, text[]) to authenticated;
+grant execute on function public.cast_game_vote(bigint, text) to authenticated;
+grant execute on function public.close_game_vote(bigint) to authenticated;
+grant execute on function public.decide_game_vote(bigint, text) to authenticated;
+grant execute on function public.stop_game_votes(uuid) to authenticated;
+
+
 -- ===== features\spectateur.sql =====
 -- =============================================================================
 -- MODE SPECTATEUR — idempotent, exécuté APRÈS schema.sql (features/*).
@@ -4057,281 +4301,3 @@ grant execute on function public.soiree_standings(uuid) to authenticated;
 grant execute on function public.my_soirees_history() to authenticated;
 grant execute on function public.soiree_history_detail(uuid) to authenticated;
 grant execute on function public.profile_stats(uuid) to authenticated;
-
-
--- ===== features\tenues.sql =====
--- =============================================================================
--- Tenues (skins vestimentaires) — idempotent, exécuté APRÈS schema.sql.
--- Une tenue = une variante du chibi (public/chibis/<slug>/<tenue>/<expr>.webp),
--- débloquée par une condition du catalogue (aujourd'hui : N victoires dans un jeu).
--- =============================================================================
-
--- ---- Tables -----------------------------------------------------------------
-
-create table if not exists public.tenues (
-  id             text primary key,
-  label          text not null,
-  emoji          text not null,
-  game_id        text,                                  -- null = tous jeux confondus
-  condition_type text not null default 'game_wins',     -- 'default' | 'game_wins' | 'duel_wins' | 'trophy'
-  threshold      integer not null default 10,
-  sort_order     integer not null default 100,
-  has_art        boolean not null default false         -- informatif ; le front lit tenues-art.generated.ts
-);
--- Tenue SECRÈTE (condition_type = 'trophy') : offerte par le trophée `trophy_id` (trigger de trophees.sql),
--- jamais gagnée aux victoires, tous ses stickers sont offerts. Pas de FK : `trophies` est créée après.
-alter table public.tenues add column if not exists trophy_id text;
-
-create table if not exists public.tenue_unlocks (
-  profile_id  uuid not null references public.profiles(id) on delete cascade,
-  tenue_id    text not null references public.tenues(id) on delete cascade,
-  unlocked_at timestamptz not null default now(),
-  primary key (profile_id, tenue_id)
-);
-create index if not exists tenue_unlocks_profile_idx on public.tenue_unlocks(profile_id);
-
-alter table public.profiles add column if not exists equipped_tenue text not null default 'default';
-
--- ---- Catalogue (has_art jamais écrasé) ----------------------------------------
-
-insert into public.tenues (id, label, emoji, game_id, condition_type, threshold, sort_order) values
-  ('default',  'Tenue de soirée', '🎉', null,             'default',   0,  0),
-  ('star',     'Star',            '🌟', 'qui-de-nous',    'game_wins', 10, 10),
-  ('espion',   'Espion',          '🕵️', 'undercover',     'game_wins', 10, 20),
-  ('croupier', 'Croupier',        '🃏', 'pas-de-bol',     'game_wins', 10, 30),
-  ('prof',     'Prof',            '🎓', 'cerveau-en-fete','game_wins', 10, 40),
-  ('ecolier',  'Écolier',         '🎒', 'petit-bac',      'game_wins', 10, 50),
-  ('artiste',  'Artiste',         '🎨', 'dessine-devine', 'game_wins', 10, 60),
-  ('loup',       'Loup',          '🐺', 'loup-garou',     'game_wins', 10, 70),
-  ('artificier', 'Artificier',    '💣', 'bombe-a-mots',   'game_wins', 10, 80),
-  ('pirate',     'Pirate',        '🏴‍☠️', 'menteur',        'game_wins', 10, 90),
-  ('bowler',     'Bowler',        '🎳', 'bowling',        'game_wins', 10, 100),
-  ('philosophe', 'Philosophe',    '🤔', 'tu-preferes',    'game_wins', 10, 110),
-  ('vedette',    'Star de cinéma','🎬', 'qui-suis-je',    'game_wins', 10, 120),
-  ('archer',     'Archer',        '🏹', 'le-plus-proche', 'game_wins', 10, 130),
-  ('comedien',   'Comédien',      '🎭', 'action-ou-verite','game_wins', 10, 140),
-  ('coach',      'Coach',         '📣', 'devine-en-equipe','game_wins', 10, 150),
-  ('stratege',   'Stratège',      '🧠', 'quatre-a-la-suite','duel_wins', 10, 160),
-  ('ninja',      'Ninja',         '🥷', 'morpion',        'duel_wins', 10, 170),
-  ('amiral',     'Amiral',        '⚓', 'bataille-navale','duel_wins', 10, 180),
-  ('magnat',     'Magnat',        '🎩', 'tour-des-potes', 'game_wins', 10, 190),
-  ('pilote',     'Pilote',        '🏎️', 'dede-kart',      'game_wins', 10, 200),
-  ('hacker',     'Hacker',        '💻', 'nom-de-code',    'game_wins', 10, 210),
-  ('grandmaitre', 'Grand Maître', '♟️', 'echecs',         'duel_wins', 10, 220),
-  ('cowboy',     'Cow-boy',       '🤠', 'kems',           'game_wins', 10, 230),
-  ('golfer',     'Golfeur',       '⛳', 'mini-golf',      'game_wins', 10, 240),
-  ('host',       'Animateur Télé', '🎤', 'dede-party',    'game_wins', 5,  250)
-on conflict (id) do update
-  set label          = excluded.label,
-      emoji          = excluded.emoji,
-      game_id        = excluded.game_id,
-      condition_type = excluded.condition_type,
-      threshold      = excluded.threshold,
-      sort_order     = excluded.sort_order;
-
--- Tenue secrète « Madame Irma » : planche de 12 stickers « voyante », débloquée par le trophée gen_madame_irma
--- (3 bons pronostics d'affilée). evaluate_tenues l'ignore (condition 'trophy' = jamais remplie aux victoires).
-insert into public.tenues (id, label, emoji, game_id, condition_type, threshold, sort_order, trophy_id) values
-  ('irma', 'Madame Irma', '🔮', null, 'trophy', 0, 900, 'gen_madame_irma'),
-  -- Tenue de Noël secrète « Lutin » : trophée gen_esprit_noel (12 cases du calendrier de l'Avent ouvertes).
-  ('lutin', 'Lutin', '🧝', null, 'trophy', 0, 901, 'gen_esprit_noel'),
-  -- Tenue de Noël secrète « Père Noël » (art santa) : palier 30 du Pass de Noël (_noel_claim, noel.sql), sans trophée.
-  ('pere_noel', 'Père Noël', '🎅', null, 'trophy', 0, 902, null)
-on conflict (id) do update
-  set label          = excluded.label,
-      emoji          = excluded.emoji,
-      game_id        = excluded.game_id,
-      condition_type = excluded.condition_type,
-      threshold      = excluded.threshold,
-      sort_order     = excluded.sort_order,
-      trophy_id      = excluded.trophy_id;
-
--- Rattrapage (idempotent) : palier 30 du Pass de Noël déjà inscrit -> tenue Père Noël.
-insert into public.tenue_unlocks(profile_id, tenue_id)
-select c.profile_id, 'pere_noel' from public.noel_claims c where c.kind = 'pass' and c.tier = 30
-on conflict do nothing;
-
--- Tenue équipée invalide -> retour à 'default'
-update public.profiles set equipped_tenue = 'default'
- where equipped_tenue not in (select id from public.tenues);
-
--- ---- Profil : ajoute equipped_tenue -------------------------------------------
-
-create or replace function public._profile_json(p_id uuid)
-returns jsonb language sql stable security definer
-set search_path = public, extensions
-as $$
-  select jsonb_build_object(
-    'id', p.id, 'slug', p.slug, 'first_name', p.first_name, 'nickname', p.nickname,
-    'is_admin', p.is_admin, 'equipped_expression', p.equipped_expression,
-    'equipped_tenue', p.equipped_tenue,
-    'expressions', to_jsonb(p.expressions), 'xp', p.xp, 'level', public.level_for_xp(p.xp),
-    'sort_order', p.sort_order, 'created_at', p.created_at)
-  from public.profiles p where p.id = p_id
-$$;
-
--- Changement des colonnes de retour : drop obligatoire.
-drop function if exists public.list_profiles_public();
-create function public.list_profiles_public()
-returns table (id uuid, slug text, first_name text, nickname text,
-               equipped_expression text, equipped_tenue text, expressions text[], has_pin boolean)
-language sql stable security definer
-set search_path = public, extensions
-as $$
-  select p.id, p.slug, p.first_name, p.nickname, p.equipped_expression, p.equipped_tenue, p.expressions,
-         exists (select 1 from public.profile_credentials c where c.profile_id = p.id)
-  from public.profiles p
-  where not p.is_guest  -- écran de connexion : la bande seulement
-  order by p.sort_order, p.slug
-$$;
-revoke all on function public.list_profiles_public() from public;
-grant execute on function public.list_profiles_public() to anon, authenticated;
-
--- ---- Vues de classement : ajoutent equipped_tenue -----------------------------
-
-drop view if exists public.leaderboard_general;
-create view public.leaderboard_general with (security_invoker = true) as
-select p.id as profile_id, p.slug, p.first_name, p.nickname, p.equipped_expression, p.equipped_tenue,
-       p.xp, public.level_for_xp(p.xp) as level,
-       coalesce(s.wins, 0) as wins,
-       coalesce(s.games_played, 0) as games_played,
-       rank() over (order by coalesce(s.wins, 0) desc) as rank
-from public.profiles p
-left join public.player_stats s on s.profile_id = p.id
-where not p.is_guest;  -- invités hors classements (features/guest.sql)
-
-drop view if exists public.leaderboard_by_game;
-create view public.leaderboard_by_game with (security_invoker = true) as
-select mp.game_id, p.id as profile_id, p.slug, p.first_name, p.nickname, p.equipped_expression, p.equipped_tenue,
-       count(*)::integer as games_played,
-       (count(*) filter (where mp.won))::integer as wins,
-       coalesce(sum(mp.points), 0)::integer as points_total,
-       rank() over (partition by mp.game_id
-                    order by count(*) filter (where mp.won) desc, coalesce(sum(mp.points), 0) desc) as rank
-from public.match_players mp
-join public.profiles p on p.id = mp.profile_id and not p.is_guest
-group by mp.game_id, p.id;
-
-revoke all on table public.leaderboard_general, public.leaderboard_by_game from anon, authenticated;
-grant select on table public.leaderboard_general, public.leaderboard_by_game to authenticated;
-
--- ---- RLS ----------------------------------------------------------------------
-
-alter table public.tenues enable row level security;
-alter table public.tenue_unlocks enable row level security;
-
-drop policy if exists tenues_select on public.tenues;
-create policy tenues_select on public.tenues for select to authenticated using (true);
-
-drop policy if exists tenue_unlocks_select on public.tenue_unlocks;
-create policy tenue_unlocks_select on public.tenue_unlocks for select to authenticated using (true);
-
-revoke all on table public.tenues, public.tenue_unlocks from anon, authenticated;
-grant select on table public.tenues, public.tenue_unlocks to authenticated;
-
--- ---- Évaluation ---------------------------------------------------------------
-
--- Débloque les tenues dont la condition est remplie ; renvoie les ids NOUVELLEMENT débloqués.
--- condition_type : 'game_wins' = au moins `threshold` victoires (match_players.won) dans `game_id` ;
--- 'duel_wins' = au moins `threshold` duels remportés (somme de match_players.stats.duel_wins)
--- (tous jeux si game_id est null) ; 'trophy' = tenue secrète offerte par un trophée (trigger de trophees.sql),
--- jamais débloquée ici (else false). Ajouter un type = ajouter un `when` ci-dessous.
-create or replace function public.evaluate_tenues(p_profile_id uuid)
-returns text[] language plpgsql security definer
-set search_path = public, extensions
-as $$
-declare
-  t      record;
-  v_ok   boolean;
-  v_new  text[] := '{}';
-  v_rows integer;
-begin
-  for t in
-    select * from public.tenues x
-     where x.condition_type <> 'default'
-       and not exists (select 1 from public.tenue_unlocks u
-                        where u.profile_id = p_profile_id and u.tenue_id = x.id)
-     order by x.sort_order
-  loop
-    v_ok := case t.condition_type
-      when 'game_wins' then
-        (select count(*) from public.match_players mp
-          where mp.profile_id = p_profile_id and mp.won
-            and (t.game_id is null or mp.game_id = t.game_id)) >= t.threshold
-      -- Jeux en duel : chaque DUEL remporté compte (stats.duel_wins de chaque session).
-      when 'duel_wins' then
-        (select coalesce(sum(case when mp.stats->>'duel_wins' ~ '^\d{1,6}$'
-                                  then (mp.stats->>'duel_wins')::integer else 0 end), 0)
-           from public.match_players mp
-          where mp.profile_id = p_profile_id
-            and (t.game_id is null or mp.game_id = t.game_id)) >= t.threshold
-      else false
-    end;
-    if v_ok then
-      insert into public.tenue_unlocks(profile_id, tenue_id) values (p_profile_id, t.id)
-      on conflict do nothing;
-      get diagnostics v_rows = row_count;
-      if v_rows > 0 then v_new := v_new || t.id; end if;
-    end if;
-  end loop;
-  return v_new;
-end $$;
-
--- Hook de fin de partie (cf. schema.sql) : {profile_id: [tenue_ids]} (non vides seulement).
-create or replace function public._after_finish_match(p_match_id uuid, p_profile_ids uuid[])
-returns jsonb language plpgsql security definer
-set search_path = public, extensions
-as $$
-declare
-  v_id  uuid;
-  v_new text[];
-  v_map jsonb := '{}'::jsonb;
-begin
-  foreach v_id in array coalesce(p_profile_ids, '{}') loop
-    v_new := public.evaluate_tenues(v_id);
-    if coalesce(array_length(v_new, 1), 0) > 0 then
-      v_map := v_map || jsonb_build_object(v_id::text, to_jsonb(v_new));
-    end if;
-  end loop;
-  return v_map;
-end $$;
-
--- ---- Équiper -------------------------------------------------------------------
-
-create or replace function public.equip_tenue(p_tenue text)
-returns jsonb language plpgsql security definer
-set search_path = public, extensions
-as $$
-declare
-  v_me uuid := public._require_profile();
-begin
-  if not exists (select 1 from public.tenues where id = p_tenue) then
-    raise exception 'unknown_tenue';
-  end if;
-  if p_tenue <> 'default' and not exists (
-    select 1 from public.tenue_unlocks where profile_id = v_me and tenue_id = p_tenue
-  ) then
-    raise exception 'tenue_locked';
-  end if;
-  -- Trophées : le sticker porté ne vaut que pour la planche d'une tenue précise (cf. trophees.sql,
-  -- _tenue_slot_ok) ; en changeant de tenue il repasse sur `joie` (le front peut le rééquiper).
-  update public.profiles set equipped_tenue = p_tenue,
-         equipped_expression = case
-           when p_tenue is distinct from equipped_tenue and (p_tenue <> 'default' or equipped_expression ~ '^extra[0-9]+$')
-           then 'joie' else equipped_expression end
-   where id = v_me;
-  return public._profile_json(v_me);
-end $$;
-
--- ---- Grants --------------------------------------------------------------------
-
-revoke all on function public._profile_json(uuid) from public, anon, authenticated;
-revoke all on function public.evaluate_tenues(uuid) from public, anon, authenticated;
-revoke all on function public._after_finish_match(uuid, uuid[]) from public, anon, authenticated;
-revoke all on function public.equip_tenue(text) from public, anon;
-grant execute on function public.equip_tenue(text) to authenticated;
-
--- Rattrapage (idempotent) : victoires déjà acquises avant l'installation des tenues,
--- et expressions de la palette des tenues (pouces, timide, déterminé) pour tous les persos.
-select public.evaluate_tenues(id) from public.profiles;
-select public.evaluate_unlocks(id) from public.profiles;
