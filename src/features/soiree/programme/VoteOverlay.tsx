@@ -6,7 +6,7 @@ import { fx } from '@/lib/feedback'
 import { getGame } from '@/games/registry'
 import type { GameDefinition, PlayerInfo } from '@/games/types'
 import { VoterStrip } from '@/features/soiree/components'
-import { errorCode } from '@/features/soiree/errors'
+import { errorCode, toastError } from '@/features/soiree/errors'
 import { useCountdown } from '@/features/soiree/useServerClock'
 import { castGameVote, closeGameVote, decideGameVote, type GameVote } from './api'
 import { styleMeta } from './styles'
@@ -58,10 +58,12 @@ export function VoteOverlay({ vote, meId, isHost, hostName, playerIds, players, 
   const winner = vote.status === 'closed' && vote.winner ? getGame(vote.winner) : undefined
   const announced = useRef(false)
   useEffect(() => {
-    if (!winner || announced.current) return
-    announced.current = true
-    fx.fanfare()
-    burst({ x: 0.5, y: 0.5 }, 160)
+    if (!winner) return
+    if (!announced.current) {
+      announced.current = true
+      fx.fanfare()
+      burst({ x: 0.5, y: 0.5 }, 160)
+    }
     const t = window.setTimeout(onClose, ANNOUNCE_MS)
     return () => clearTimeout(t)
   }, [winner, onClose])
@@ -73,13 +75,13 @@ export function VoteOverlay({ vote, meId, isHost, hostName, playerIds, players, 
     const { error } = await castGameVote(vote.id, gameId)
     setPending(null)
     // vote_closed : le résultat arrive par Realtime, pas d'erreur rouge.
-    if (error && errorCode(error) !== 'vote_closed') console.warn('cast_game_vote', error.message)
+    if (error && errorCode(error) !== 'vote_closed') toastError(error)
   }
   const decide = async (gameId: string) => {
     setPending(gameId)
     const { error } = await decideGameVote(vote.id, gameId)
     setPending(null)
-    if (error) console.warn('decide_game_vote', error.message)
+    if (error && errorCode(error) !== 'vote_closed') toastError(error)
   }
 
   const secs = Math.ceil(left / 1000)
