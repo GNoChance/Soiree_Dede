@@ -3741,7 +3741,10 @@ begin
   insert into public.soiree_votes(soiree_id, host_id, style, game_ids, deadline, status)
     values (p_soiree_id, v_me, p_style, v_ids, now() + interval '30 seconds', 'open')
     returning * into v_row;
-  delete from public.soiree_votes where soiree_id = p_soiree_id and id < v_row.id - 19;
+  -- purge : on garde les 20 derniers votes de CETTE soirée (l'identité est globale)
+  delete from public.soiree_votes
+   where id in (select id from public.soiree_votes where soiree_id = p_soiree_id
+                 order by id desc offset 20);
   return public._game_vote_json(v_row);
 end $$;
 

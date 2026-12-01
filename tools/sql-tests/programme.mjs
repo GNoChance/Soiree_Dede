@@ -94,6 +94,19 @@ const again = await open(0)
 ok('open après stop OK', !again.err, again.err)
 await call(0, `select public.stop_game_votes($1) r`, [sid])
 
+// --- purge : 20 derniers votes de la soirée, même entrelacés avec ceux d'une autre soirée
+const s2 = await call(3, `select public.create_soiree($1) r`, [[]])
+ok('2e soirée', !s2.err, s2.err)
+for (let k = 0; k < 25; k++) {
+  await db.query(`insert into public.soiree_votes(soiree_id, host_id, style, game_ids, deadline, status) values ($1,$2,'tout','{x,y}', now(), 'closed')`, [sid, A])
+  await db.query(`insert into public.soiree_votes(soiree_id, host_id, style, game_ids, deadline, status) values ($1,$2,'tout','{x,y}', now(), 'closed')`, [s2.r.id, prof[3].id])
+}
+await open(0)
+const cnt = async (id) => (await db.query(`select count(*)::int n from public.soiree_votes where soiree_id = $1`, [id])).rows[0].n
+ok('purge : 20 votes gardés pour la soirée 1', (await cnt(sid)) === 20, String(await cnt(sid)))
+ok('purge : autre soirée intacte', (await cnt(s2.r.id)) === 25)
+await call(0, `select public.stop_game_votes($1) r`, [sid])
+
 // --- match en cours
 await db.query(`insert into public.matches(soiree_id, game_id, status) values ($1,'morpion','playing')`, [sid])
 ok('open pendant match : match_in_progress', has(await open(0), 'match_in_progress'))
