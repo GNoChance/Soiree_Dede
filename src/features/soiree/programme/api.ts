@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useResync } from '@/features/soiree/hooks'
 import { loose } from '@/features/soiree/hostTools'
 import type { ProgrammeStyle } from './styles'
@@ -30,16 +30,29 @@ let seq = 0
 /** Dernier vote de la soirée, en direct (INSERT + UPDATE Realtime). */
 export function useLatestGameVote(soireeId: string | null): GameVote | null {
   const [vote, setVote] = useState<GameVote | null>(null)
-  const keep = useCallback((v: GameVote) => setVote((cur) => (cur && cur.id > v.id ? cur : v)), [])
+  const epoch = useRef(0) // change à chaque changement de soirée / démontage : invalide les fetchs en vol
+  const live = useRef(0) // compte les événements Realtime reçus : un fetch démarré avant eux est périmé
+
+  const keep = useCallback(
+    (v: GameVote) => {
+      if (v.soiree_id !== soireeId) return
+      setVote((cur) => (cur && cur.id > v.id ? cur : v))
+    },
+    [soireeId],
+  )
 
   const refetch = useCallback(async () => {
     if (!soireeId) return
+    const e = epoch.current
+    const l = live.current
     const { data, error } = await loose.from('soiree_votes').select('*').eq('soiree_id', soireeId)
+    if (e !== epoch.current || l !== live.current) return
     if (error || !Array.isArray(data) || !data.length) return
     keep((data as GameVote[]).reduce((m, v) => (v.id > m.id ? v : m)))
   }, [soireeId, keep])
 
   useEffect(() => {
+    epoch.current++
     setVote(null)
     if (!soireeId) return
     void refetch()
@@ -47,10 +60,15 @@ export function useLatestGameVote(soireeId: string | null): GameVote | null {
       .channel(`soiree-votes:${soireeId}:${Date.now().toString(36)}:${++seq}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'soiree_votes', filter: `soiree_id=eq.${soireeId}` }, (p) => {
         const r = p.new as Partial<GameVote>
-        if (typeof r.id === 'number' && Array.isArray(r.game_ids)) keep(r as GameVote)
+        if (typeof r.id === 'number' && Array.isArray(r.game_ids)) {
+          live.current++
+          keep(r as GameVote)
+        }
       })
     ch.subscribe()
     return () => {
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- compteur, pas un nœud DOM
+      epoch.current++
       void loose.removeChannel(ch)
     }
   }, [soireeId, refetch, keep])
