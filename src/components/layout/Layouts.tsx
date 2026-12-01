@@ -10,6 +10,7 @@ import { isSupabaseConfigured, SUPABASE_MISSING_MESSAGE } from '@/lib/supabase'
 import { LiveSoireeBanner } from '@/features/soiree/SoireeLive'
 import { SoireeChat } from '@/features/chat/SoireeChat'
 import { WheelWatcher } from '@/features/soiree/WheelWatcher'
+import { VoteWatcher } from '@/features/soiree/programme/VoteWatcher'
 import { ReveillonWatcher } from '@/features/reveillon/ReveillonWatcher'
 import { AnimatedOutlet } from './AnimatedOutlet'
 import { BottomNav } from './BottomNav'
@@ -50,6 +51,7 @@ export function Root() {
       <LiveSoireeBanner />
       <SoireeChat />
       <WheelWatcher />
+      <VoteWatcher />
       <ReveillonWatcher />
       <PresencePinger />
       <ToastHost />
