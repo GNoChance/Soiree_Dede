@@ -39,6 +39,12 @@ import { TutoButton } from '@/features/tutos/TutoButton'
 import { readScenario } from '@/features/reveillon/api'
 import { ReveillonLauncher } from '@/features/reveillon/ReveillonLauncher'
 import { ReveillonStage } from '@/features/reveillon/ReveillonStage'
+import { StylePicker } from '@/features/soiree/programme/StylePicker'
+import { ProgrammeCard } from '@/features/soiree/programme/ProgrammeCard'
+import { VoteLayer } from '@/features/soiree/programme/VoteWatcher'
+import { openGameVote, stopGameVotes, useLatestGameVote } from '@/features/soiree/programme/api'
+import { ANNOUNCE_MS } from '@/features/soiree/programme/VoteOverlay'
+import { pickCandidates, type ProgrammeStyle } from '@/features/soiree/programme/styles'
 import { ChallengeLaunchCard } from '@/features/mises/ChallengeLaunchCard'
 
 export function SoireePage() {
@@ -90,6 +96,82 @@ export function SoireePage() {
   })
   const { bannedIds, refetchBans } = useBannedPlayers(id ?? '', Boolean(id) && isHost)
   const idleDeadline = soirees.find((s) => s.id === id)?.idle_deadline ?? null
+
+  // Programme « La soirée de <hôte> » : vote du prochain jeu.
+  const vote = useLatestGameVote(id ?? null)
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [programmeBusy, setProgrammeBusy] = useState(false)
+  /** Jeux déjà joués ce soir (parties de la soirée), rechargés à chaque changement de partie. */
+  const [playedIds, setPlayedIds] = useState<string[]>([])
+  useEffect(() => {
+    if (!id) return
+    let alive = true
+    void supabase
+      .from('matches')
+      .select('game_id')
+      .eq('soiree_id', id)
+      .then(({ data: rows }) => {
+        if (alive && rows) setPlayedIds([...new Set(rows.map((r) => r.game_id as string))])
+      })
+    return () => {
+      alive = false
+    }
+  }, [id, match?.id, match?.status])
+  const programmeActive = Boolean(vote && !vote.stopped_at)
+  // Hôte : le gagnant d'un vote vu se clore est lancé une seule fois (garde sessionStorage par id de vote).
+  const seenOpenVotes = useRef(new Set<number>())
+  const voteStatus = vote?.status
+  const voteId = vote?.id
+  const voteWinner = vote?.winner ?? null
+  const voteStopped = Boolean(vote?.stopped_at)
+  useEffect(() => {
+    if (voteId == null) return
+    if (voteStatus !== 'closed') seenOpenVotes.current.add(voteId)
+  }, [voteId, voteStatus])
+  useEffect(() => {
+    if (!isHost || voteId == null || voteStatus !== 'closed' || !voteWinner || voteStopped || !seenOpenVotes.current.has(voteId)) return
+    const t = window.setTimeout(() => {
+      let done: string[] = []
+      try {
+        done = JSON.parse(sessionStorage.getItem('vote-launched') ?? '[]') as string[]
+      } catch {
+        /* ignoré */
+      }
+      if (done.includes(String(voteId))) return
+      try {
+        sessionStorage.setItem('vote-launched', JSON.stringify([...done.slice(-19), String(voteId)]))
+      } catch {
+        /* ignoré */
+      }
+      setLaunchReq({ id: voteWinner, n: Date.now() })
+    }, ANNOUNCE_MS)
+    return () => window.clearTimeout(t)
+  }, [isHost, voteId, voteStatus, voteWinner, voteStopped])
+  const styleCount = (style: ProgrammeStyle) => GAMES.filter((g) => g.minPlayers <= playerIds.length && playerIds.length <= g.maxPlayers && (style === 'tout' || g.styles?.includes(style))).length
+  const styleDisabledReason = (style: ProgrammeStyle) => (styleCount(style) < 2 ? `Pas assez de jeux pour ${playerIds.length} joueurs` : null)
+  const startVote = async (style: ProgrammeStyle) => {
+    if (!id || programmeBusy) return
+    setProgrammeBusy(true)
+    try {
+      const ids = pickCandidates(GAMES, style, playerIds.length, new Set(playedIds))
+      if (ids.length < 2) return toast.error(`Pas assez de jeux pour ${playerIds.length} joueurs.`)
+      setPickerOpen(false)
+      const { error } = await openGameVote(id, style, ids)
+      if (error) toastError(error)
+    } finally {
+      setProgrammeBusy(false)
+    }
+  }
+  const stopProgramme = async () => {
+    if (!id) return
+    setProgrammeBusy(true)
+    try {
+      const { error } = await stopGameVotes(id)
+      if (error) toastError(error)
+    } finally {
+      setProgrammeBusy(false)
+    }
+  }
 
   // La partie en cours de CETTE soirée change (démarrage, fin, annulation) : l'échéance
   // de fin auto change aussi -> on recharge mes soirées.
@@ -216,6 +298,19 @@ export function SoireePage() {
         <ChallengeLaunchCard soireeId={soiree.id} isHost={isHost} meId={meId} byId={byId} busy={Boolean(match) || Boolean(launching)} onStarted={(matchId, game) => setLaunching((l) => l ?? { id: matchId, game })} />
       )}
 
+      {!scenario && programmeActive && vote && !match && !launching && (
+        <ProgrammeCard
+          vote={vote}
+          isHost={isHost}
+          hostName={playerOrPlaceholder(byId, soiree.host_id).nickname}
+          busy={programmeBusy}
+          playedWinners={playedIds}
+          onNext={() => void startVote(vote.style)}
+          onChangeStyle={() => setPickerOpen(true)}
+          onStop={() => void stopProgramme()}
+        />
+      )}
+
       {scenario ? (
         <ReveillonStage
           soireeId={soiree.id}
@@ -238,6 +333,8 @@ export function SoireePage() {
             meId={meId}
             busy={Boolean(match) || Boolean(launching)}
             launchReq={launchReq}
+            hostName={playerOrPlaceholder(byId, soiree.host_id).nickname}
+            onProgramme={() => setPickerOpen(true)}
             preset={preset}
             onSpin={async (ids) => {
               const { spin, error } = await spinWheel(soiree.id, ids)
@@ -276,6 +373,8 @@ export function SoireePage() {
           onDone={() => navigate(`/partie/${launching.id}`)}
         />
       )}
+      {isHost && <StylePicker open={pickerOpen} onClose={() => setPickerOpen(false)} onPick={(st) => void startVote(st)} disabledReason={styleDisabledReason} />}
+      {!launching && !ended && !match && <VoteLayer vote={vote} meId={meId} isHost={isHost} hostName={playerOrPlaceholder(byId, soiree.host_id).nickname} playerIds={playerIds} players={byId} />}
       {wheel && !launching && !ended && (
         <GameWheel
           spin={wheel}
@@ -538,7 +637,7 @@ function WaitingCard({ hostName, meSlug }: { hostName: string; meSlug?: string }
 
 const LAST_GAME_KEY = 'dede:last-game'
 
-function HostPanel({ soireeId, playerIds, byId, meId, busy, launchReq, preset, onSpin, idleDeadline, onBarHeight, onStarted }: { preset?: LauncherPreset; launchReq: { id: string; n: number } | null; onSpin: (gameIds: string[]) => Promise<void>; soireeId: string; playerIds: string[]; byId: ReturnType<typeof usePlayers>['byId']; meId: string; busy: boolean; idleDeadline: string | null; onBarHeight: (h: number) => void; onStarted: (matchId: string, game: string) => void }) {
+function HostPanel({ soireeId, playerIds, byId, meId, busy, launchReq, hostName, onProgramme, preset, onSpin, idleDeadline, onBarHeight, onStarted }: { hostName: string; onProgramme: () => void; preset?: LauncherPreset; launchReq: { id: string; n: number } | null; onSpin: (gameIds: string[]) => Promise<void>; soireeId: string; playerIds: string[]; byId: ReturnType<typeof usePlayers>['byId']; meId: string; busy: boolean; idleDeadline: string | null; onBarHeight: (h: number) => void; onStarted: (matchId: string, game: string) => void }) {
   // Hauteur réelle de la barre fixée (police agrandie, compte à rebours, message d'erreur…).
   const barRef = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -703,6 +802,9 @@ function HostPanel({ soireeId, playerIds, byId, meId, busy, launchReq, preset, o
           🎡 Roue
         </Button>
       </div>
+      <Button variant="secondary" fullWidth disabled={busy} onClick={onProgramme}>
+        🎩 La soirée de {hostName}
+      </Button>
       {/* Carrousel horizontal compact : la page reste courte même avec beaucoup de jeux. */}
       <div className="-mx-4 overflow-x-auto px-4 pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         <div className="flex w-max gap-2.5">

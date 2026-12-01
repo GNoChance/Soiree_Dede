@@ -4,7 +4,8 @@ import { useSession } from '@/store/session'
 import { usePlayers } from '@/features/soiree/players'
 import { useActiveSoireesStore } from '@/features/soiree/activeSoirees'
 import type { ActiveSoireeJson } from '@/types/db'
-import { useLatestGameVote } from './api'
+import type { PlayerInfo } from '@/games/types'
+import { useLatestGameVote, type GameVote } from './api'
 import { VoteOverlay } from './VoteOverlay'
 
 /**
@@ -30,6 +31,14 @@ export function VoteWatcher() {
 function SoireeVote({ soiree, meId }: { soiree: ActiveSoireeJson; meId: string }) {
   const vote = useLatestGameVote(soiree.id)
   const { byId } = usePlayers()
+  // Dans le salon de cette soirée, SoireePage affiche déjà la carte (comme WheelWatcher).
+  const inSalon = useActiveSoireesStore((s) => s.viewing?.soireeId === soiree.id && s.viewing.kind === 'salon')
+  if (inSalon) return null
+  return <VoteLayer vote={vote} meId={meId} isHost={soiree.host_id === meId} hostName={soiree.host?.nickname ?? 'L’hôte'} playerIds={soiree.player_ids} players={byId} />
+}
+
+/** Carte de vote d'une soirée (ouverte, ou annonce d'un vote vu ouvert puis clos) ; masquée une fois fermée par l'utilisateur. */
+export function VoteLayer({ vote, ...rest }: { vote: GameVote | null; meId: string; isHost: boolean; hostName: string; playerIds: string[]; players: Record<string, PlayerInfo> }) {
   // Votes vus ouverts pendant cette session : seule leur clôture déclenche l'annonce (pas un vieux vote après rechargement).
   const seenOpen = useRef(new Set<number>())
   const [dismissed, setDismissed] = useState<number | null>(null)
@@ -37,15 +46,5 @@ function SoireeVote({ soiree, meId }: { soiree: ActiveSoireeJson; meId: string }
   if (!vote || vote.stopped_at || dismissed === vote.id) return null
   if (vote.status !== 'closed') seenOpen.current.add(vote.id)
   else if (!seenOpen.current.has(vote.id) || !vote.winner) return null
-  return (
-    <VoteOverlay
-      vote={vote}
-      meId={meId}
-      isHost={soiree.host_id === meId}
-      hostName={soiree.host?.nickname ?? 'L’hôte'}
-      playerIds={soiree.player_ids}
-      players={byId}
-      onClose={onClose}
-    />
-  )
+  return <VoteOverlay vote={vote} onClose={onClose} {...rest} />
 }
