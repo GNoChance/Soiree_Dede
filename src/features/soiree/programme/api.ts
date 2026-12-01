@@ -30,6 +30,8 @@ let seq = 0
 /** Table pas encore créée (SQL non collé) : code Postgres 42P01 ou PostgREST PGRST205. */
 const isMissingTable = (e: { code?: string } | null) => e?.code === '42P01' || e?.code === 'PGRST205'
 
+const STATUS_RANK: Record<GameVote['status'], number> = { open: 0, tie: 1, closed: 2 }
+
 /** Dernier vote de la soirée, en direct (INSERT + UPDATE Realtime) ; `keep` réinjecte un vote renvoyé par une RPC. */
 export function useLatestGameVote(soireeId: string | null): { vote: GameVote | null; keep: (v: GameVote) => void } {
   const [vote, setVote] = useState<GameVote | null>(null)
@@ -39,7 +41,13 @@ export function useLatestGameVote(soireeId: string | null): { vote: GameVote | n
   const keep = useCallback(
     (v: GameVote) => {
       if (v.soiree_id !== soireeId) return
-      setVote((cur) => (cur && cur.id > v.id ? cur : v))
+      setVote((cur) => {
+        if (!cur || v.id > cur.id) return v
+        if (v.id < cur.id) return cur
+        // Même vote : une réponse RPC en retard ne doit jamais faire reculer l'état (closed → open, arrêté → actif).
+        if (STATUS_RANK[v.status] < STATUS_RANK[cur.status] || (cur.stopped_at && !v.stopped_at)) return cur
+        return v
+      })
     },
     [soireeId],
   )

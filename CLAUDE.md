@@ -57,6 +57,7 @@ Utilisateur seul sur le projet : commits directement sur `main`.
   - `fable-createur` (**Fable**) : idées de jeux, règles, textes humoristiques, questions de quiz, prompts d'images chibi.
   - `sonnet-dev` (**Sonnet**) : logique d'un jeu, refactoring, state, PWA, intégration d'assets/animations.
   - `opus-expert` (**Opus**) : seulement sur demande ou si `sonnet-dev` a échoué (sync temps réel, architecture).
+  - **Fable (quota hebdo limité)** : `fable-createur` et `lead-tech-idees` restent sur Fable, mais ne les lancer que quand c'est vraiment utile (vraie création, vrai brainstorm demandé) ; sinon Sonnet/Opus.
   - Idées à challenger → skill `/brainstorm` (débat `lead-tech-idees` Fable ↔ `avocat-du-diable` Sonnet, synthèse top 3).
   - **Registre** : toute création/modif d'agent ou de skill → mettre à jour `C:\Users\kevin\Desktop\Claude skill-agent\CLAUDE.md` (tableau + historique daté).
   - Briefer l'agent comme un collègue (but, fichiers concernés, ce qui est déjà su), puis relayer son résultat en bref à l'utilisateur. Une tâche de 1-2 appels d'outils ou une simple question : la faire directement, sans déléguer. Dire en une ligne à quel agent la tâche part.
