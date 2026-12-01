@@ -3730,7 +3730,7 @@ begin
               where v.soiree_id = p_soiree_id and v.status in ('open', 'tie') and v.stopped_at is null) then
     raise exception 'vote_in_progress';
   end if;
-  if p_style is null or p_style not in ('culture', 'famille', 'bluff', 'duels', 'tout') then
+  if p_style is null or p_style not in ('culture', 'famille', 'bluff', 'duels', 'tout', 'survie') then
     raise exception 'invalid_style';
   end if;
   v_ids := array(select x from (select x, min(o) as o from unnest(coalesce(p_game_ids, '{}')) with ordinality t(x, o)
@@ -3868,6 +3868,331 @@ grant execute on function public.cast_game_vote(bigint, text) to authenticated;
 grant execute on function public.close_game_vote(bigint) to authenticated;
 grant execute on function public.decide_game_vote(bigint, text) to authenticated;
 grant execute on function public.stop_game_votes(uuid) to authenticated;
+
+
+-- ===== features\soiree-survie.sql =====
+-- =====================================================================
+-- Mode Survie : double élimination sur la soirée (état serveur).
+-- Table soiree_survies (lecture membres de la soirée, Realtime) + RPC security definer.
+-- Codes d'erreur : not_host, soiree_not_found, soiree_ended, invalid_players,
+--   player_not_in_soiree, survie_in_progress, match_in_progress, survie_not_found.
+-- Idempotent.
+-- =====================================================================
+create table if not exists public.soiree_survies (
+  id          bigint generated always as identity primary key,
+  soiree_id   uuid not null references public.soirees(id) on delete cascade,
+  created_by  uuid not null references public.profiles(id) on delete cascade,
+  player_ids  uuid[] not null,
+  status      text not null default 'running' check (status in ('running', 'done', 'stopped')),
+  losses      jsonb not null default '{}'::jsonb,   -- {profile_id: 0|1|2}
+  byes        jsonb not null default '{}'::jsonb,   -- {profile_id: n}
+  rounds      jsonb not null default '[]'::jsonb,   -- [{side, n, bye, matches:[match]}]
+  cur         jsonb,                                -- {r, m} | null
+  out         uuid[] not null default '{}',         -- ordre d'élimination
+  champion    uuid,
+  ranking     uuid[] not null default '{}',
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now()
+);
+create index if not exists soiree_survies_soiree_idx on public.soiree_survies(soiree_id, id);
+
+alter table public.soiree_survies enable row level security;
+drop policy if exists soiree_survies_select on public.soiree_survies;
+create policy soiree_survies_select on public.soiree_survies for select to authenticated
+  using (public.is_soiree_member(soiree_id));
+revoke all on table public.soiree_survies from anon, authenticated;
+grant select on table public.soiree_survies to authenticated;
+
+do $$
+begin
+  if not exists (select 1 from pg_publication_tables
+                  where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'soiree_survies') then
+    alter publication supabase_realtime add table public.soiree_survies;
+  end if;
+end $$;
+
+create or replace function public._survie_json(p public.soiree_survies)
+returns jsonb language sql immutable
+set search_path = public, extensions
+as $$ select to_jsonb(p); $$;
+
+-- Construit le tour suivant (ou termine la Survie). Appelant : verrou déjà posé.
+create or replace function public._survie_next_round(p_id bigint)
+returns void language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v        public.soiree_survies%rowtype;
+  v_pid    uuid;
+  v_w      uuid[];
+  v_l      uuid[];
+  v_last   jsonb;
+  v_side   text;
+  v_pool   uuid[];
+  v_bye    uuid;
+  v_n      int;
+  v_ms     jsonb := '[]'::jsonb;
+  v_champ  uuid;
+  v_done   boolean := false;
+  i        int;
+begin
+  select * into v from public.soiree_survies where id = p_id;
+  if not found or v.status <> 'running' then return; end if;
+
+  -- absents non éliminés : forfait
+  for v_pid in
+    select x from unnest(v.player_ids) x
+     where coalesce((v.losses ->> x::text)::int, 0) < 2
+       and not exists (select 1 from public.soiree_players sp
+                        where sp.soiree_id = v.soiree_id and sp.profile_id = x)
+  loop
+    v.losses := v.losses || jsonb_build_object(v_pid::text, 2);
+    v.out := v.out || v_pid;
+  end loop;
+
+  v_w := array(select x from unnest(v.player_ids) x
+                where coalesce((v.losses ->> x::text)::int, 0) = 0);
+  v_l := array(select x from unnest(v.player_ids) x
+                where coalesce((v.losses ->> x::text)::int, 0) = 1);
+  if jsonb_array_length(v.rounds) > 0 then v_last := v.rounds -> -1; end if;
+
+  if v_last is not null and v_last ->> 'side' = 'F' and (v_last -> 'matches' -> 0) ->> 'how' is not null then
+    v_champ := nullif((v_last -> 'matches' -> 0) ->> 'winner', '')::uuid;
+    v_done := true;
+  elsif coalesce(array_length(v_w, 1), 0) = 1 and coalesce(array_length(v_l, 1), 0) = 1 then
+    v_side := 'F';
+  elsif coalesce(array_length(v_w, 1), 0) + coalesce(array_length(v_l, 1), 0) <= 1 then
+    v_champ := (v_w || v_l)[1];
+    v_done := true;
+  elsif v_last ->> 'side' = 'W' and coalesce(array_length(v_l, 1), 0) >= 2 then
+    v_side := 'L';
+  elsif coalesce(array_length(v_w, 1), 0) >= 2 then
+    v_side := 'W';
+  else
+    v_side := 'L';
+  end if;
+
+  if v_done then
+    update public.soiree_survies
+       set losses = v.losses, out = v.out, cur = null, champion = v_champ,
+           status = case when v_champ is null and coalesce(array_length(v_w || v_l, 1), 0) = 0
+                              and not (v_last is not null and v_last ->> 'side' = 'F') then 'stopped' else 'done' end,
+           ranking = case when v_champ is null then '{}'::uuid[] else array[v_champ] end
+                     || array(select x from unnest(v.out) with ordinality t(x, o) order by o desc),
+           updated_at = now()
+     where id = p_id;
+    return;
+  end if;
+
+  select count(*) + 1 into v_n from jsonb_array_elements(v.rounds) r where r ->> 'side' = v_side;
+  if v_side = 'F' then
+    v_ms := jsonb_build_array(jsonb_build_object('a', v_w[1], 'b', v_l[1], 'winner', null, 'loser', null,
+      'how', null, 'draws', 0, 'game_id', null, 'match_id', null, 'replay_game', null));
+  else
+    v_pool := array(select x from unnest(case when v_side = 'W' then v_w else v_l end) x order by random());
+    if array_length(v_pool, 1) % 2 = 1 then
+      select x into v_bye from unnest(v_pool) x
+       order by coalesce((v.byes ->> x::text)::int, 0), random() limit 1;
+      v_pool := array_remove(v_pool, v_bye);
+      v.byes := v.byes || jsonb_build_object(v_bye::text, coalesce((v.byes ->> v_bye::text)::int, 0) + 1);
+    end if;
+    i := 1;
+    while i < array_length(v_pool, 1) loop
+      v_ms := v_ms || jsonb_build_object('a', v_pool[i], 'b', v_pool[i + 1], 'winner', null, 'loser', null,
+        'how', null, 'draws', 0, 'game_id', null, 'match_id', null, 'replay_game', null);
+      i := i + 2;
+    end loop;
+  end if;
+
+  update public.soiree_survies
+     set losses = v.losses, out = v.out, byes = v.byes,
+         rounds = v.rounds || jsonb_build_object('side', v_side, 'n', v_n, 'bye', v_bye, 'matches', v_ms),
+         cur = jsonb_build_object('r', jsonb_array_length(v.rounds), 'm', 0),
+         updated_at = now()
+   where id = p_id;
+  perform public._survie_settle(p_id);
+end $$;
+
+-- Enregistre le résultat du match courant (p_winner null = les deux perdent). Idempotent.
+create or replace function public._survie_record(p_id bigint, p_winner uuid, p_how text)
+returns void language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v      public.soiree_survies%rowtype;
+  v_r    int;
+  v_m    int;
+  v_mt   jsonb;
+  v_loser uuid;
+  v_pid  uuid;
+  v_next int;
+begin
+  select * into v from public.soiree_survies where id = p_id for update;
+  if not found or v.status <> 'running' or v.cur is null then return; end if;
+  v_r := (v.cur ->> 'r')::int;
+  v_m := (v.cur ->> 'm')::int;
+  v_mt := v.rounds -> v_r -> 'matches' -> v_m;
+  if v_mt is null or v_mt ->> 'how' is not null then return; end if;
+
+  if p_winner is not null then
+    if p_winner = (v_mt ->> 'a')::uuid then v_loser := (v_mt ->> 'b')::uuid;
+    elsif p_winner = (v_mt ->> 'b')::uuid then v_loser := (v_mt ->> 'a')::uuid;
+    else raise exception 'invalid_winner'; end if;
+  end if;
+
+  v_mt := v_mt || jsonb_build_object('winner', p_winner, 'loser', v_loser, 'how', p_how);
+  v.rounds := jsonb_set(v.rounds, array[v_r::text, 'matches', v_m::text], v_mt);
+
+  for v_pid in select x from unnest(case when p_winner is null
+                                         then array[(v_mt ->> 'a')::uuid, (v_mt ->> 'b')::uuid]
+                                         else array[v_loser] end) x
+  loop
+    v.losses := v.losses || jsonb_build_object(v_pid::text, coalesce((v.losses ->> v_pid::text)::int, 0) + 1);
+    if ((v.losses ->> v_pid::text)::int >= 2 or v.rounds -> v_r ->> 'side' = 'F') and not (v_pid = any (v.out)) then
+      v.out := v.out || v_pid;
+    end if;
+  end loop;
+
+  select min(ord - 1)::int into v_next
+    from jsonb_array_elements(v.rounds -> v_r -> 'matches') with ordinality t(m, ord)
+   where m ->> 'how' is null;
+
+  update public.soiree_survies
+     set rounds = v.rounds, losses = v.losses, out = v.out,
+         cur = case when v_next is null then cur else jsonb_build_object('r', v_r, 'm', v_next) end,
+         updated_at = now()
+   where id = p_id;
+  if v_next is null then perform public._survie_next_round(p_id); end if;
+  perform public._survie_settle(p_id);
+end $$;
+
+-- Tant que le match courant n'est pas lancé et contient un absent : forfait.
+create or replace function public._survie_settle(p_id bigint)
+returns void language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v    public.soiree_survies%rowtype;
+  v_mt jsonb;
+  v_a  uuid;
+  v_b  uuid;
+  v_ai boolean;
+  v_bi boolean;
+begin
+  loop
+    select * into v from public.soiree_survies where id = p_id;
+    if not found or v.status <> 'running' or v.cur is null then return; end if;
+    v_mt := v.rounds -> (v.cur ->> 'r')::int -> 'matches' -> (v.cur ->> 'm')::int;
+    if v_mt is null or v_mt ->> 'how' is not null or v_mt ->> 'match_id' is not null then return; end if;
+    v_a := (v_mt ->> 'a')::uuid;
+    v_b := (v_mt ->> 'b')::uuid;
+    v_ai := exists (select 1 from public.soiree_players where soiree_id = v.soiree_id and profile_id = v_a);
+    v_bi := exists (select 1 from public.soiree_players where soiree_id = v.soiree_id and profile_id = v_b);
+    if v_ai and v_bi then return; end if;
+    perform public._survie_record(p_id, case when v_ai then v_a when v_bi then v_b else null end, 'forfeit');
+  end loop;
+end $$;
+
+-- Lance une Survie (hôte seul), 3 à 10 joueurs de la soirée.
+create or replace function public.start_survie(p_soiree_id uuid, p_player_ids uuid[])
+returns jsonb language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v_me  uuid := public._require_profile();
+  v_s   public.soirees%rowtype;
+  v_row public.soiree_survies%rowtype;
+  v_n   int;
+  v_vid bigint;
+begin
+  select * into v_s from public.soirees where id = p_soiree_id for update;
+  if not found then raise exception 'soiree_not_found'; end if;
+  if v_s.host_id <> v_me then raise exception 'not_host'; end if;
+  if v_s.status = 'ended' then raise exception 'soiree_ended'; end if;
+  v_n := coalesce(array_length(p_player_ids, 1), 0);
+  if v_n not between 3 and 10
+     or (select count(distinct x) from unnest(p_player_ids) x) <> v_n
+     or exists (select 1 from unnest(p_player_ids) x where x is null) then
+    raise exception 'invalid_players';
+  end if;
+  if exists (select 1 from unnest(p_player_ids) x
+              where not exists (select 1 from public.soiree_players sp
+                                 where sp.soiree_id = p_soiree_id and sp.profile_id = x)) then
+    raise exception 'player_not_in_soiree';
+  end if;
+  if exists (select 1 from public.soiree_survies where soiree_id = p_soiree_id and status = 'running') then
+    raise exception 'survie_in_progress';
+  end if;
+  if exists (select 1 from public.matches m
+              where m.soiree_id = p_soiree_id and m.status in ('lobby', 'playing')) then
+    raise exception 'match_in_progress';
+  end if;
+
+  -- clôt les votes du programme (même effet que stop_game_votes)
+  update public.soiree_votes set status = 'closed', winner = null
+   where soiree_id = p_soiree_id and status in ('open', 'tie');
+  select id into v_vid from public.soiree_votes where soiree_id = p_soiree_id order by id desc limit 1;
+  if v_vid is not null then
+    update public.soiree_votes set stopped_at = now() where id = v_vid;
+  end if;
+
+  insert into public.soiree_survies(soiree_id, created_by, player_ids, losses, byes)
+    values (p_soiree_id, v_me, p_player_ids,
+            (select jsonb_object_agg(x::text, 0) from unnest(p_player_ids) x),
+            (select jsonb_object_agg(x::text, 0) from unnest(p_player_ids) x))
+    returning * into v_row;
+  perform public._survie_next_round(v_row.id);
+
+  delete from public.soiree_survies
+   where id in (select id from public.soiree_survies where soiree_id = p_soiree_id
+                 order by id desc offset 5);
+  select * into v_row from public.soiree_survies where id = v_row.id;
+  return public._survie_json(v_row);
+end $$;
+
+-- Arrête la Survie (hôte seul) ; idempotent.
+create or replace function public.stop_survie(p_survie_id bigint)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v_me  uuid := public._require_profile();
+  v_row public.soiree_survies%rowtype;
+  v_vid bigint;
+begin
+  select * into v_row from public.soiree_survies where id = p_survie_id;
+  if not found then raise exception 'survie_not_found'; end if;
+  perform 1 from public.soirees where id = v_row.soiree_id for update;
+  if not exists (select 1 from public.soirees where id = v_row.soiree_id and host_id = v_me) then
+    raise exception 'not_host';
+  end if;
+  select * into v_row from public.soiree_survies where id = p_survie_id for update;
+  if v_row.status = 'running' then
+    update public.soiree_survies
+       set status = 'stopped', cur = null,
+           ranking = array(select x from unnest(out) with ordinality t(x, o) order by o desc),
+           updated_at = now()
+     where id = p_survie_id returning * into v_row;
+  end if;
+  if exists (select 1 from public.soiree_votes
+              where soiree_id = v_row.soiree_id and style = 'survie' and status in ('open', 'tie')) then
+    update public.soiree_votes set status = 'closed', winner = null
+     where soiree_id = v_row.soiree_id and style = 'survie' and status in ('open', 'tie');
+    select id into v_vid from public.soiree_votes
+     where soiree_id = v_row.soiree_id and style = 'survie' order by id desc limit 1;
+    update public.soiree_votes set stopped_at = now() where id = v_vid;
+  end if;
+  return public._survie_json(v_row);
+end $$;
+
+revoke all on function public._survie_json(public.soiree_survies) from public, anon, authenticated;
+revoke all on function public._survie_next_round(bigint) from public, anon, authenticated;
+revoke all on function public._survie_record(bigint, uuid, text) from public, anon, authenticated;
+revoke all on function public._survie_settle(bigint) from public, anon, authenticated;
+revoke all on function public.start_survie(uuid, uuid[]) from public, anon;
+revoke all on function public.stop_survie(bigint) from public, anon;
+grant execute on function public.start_survie(uuid, uuid[]) to authenticated;
+grant execute on function public.stop_survie(bigint) to authenticated;
 
 
 -- ===== features\spectateur.sql =====
@@ -4048,264 +4373,3 @@ end $$;
 
 revoke all on function public.fun_stats(uuid) from public, anon;
 grant execute on function public.fun_stats(uuid) to authenticated;
-
-
--- ===== features\stats.sql =====
--- =============================================================================
--- STATS (lot B) — idempotent, exécuté APRÈS schema.sql (features/*).
--- Classement de soirée, historique des soirées, profil / statistiques.
--- Tout est DÉRIVÉ de soirees / soiree_players / matches / match_players :
--- aucune table nouvelle, juste des RPC security definer renvoyant du jsonb.
---
--- BARÈME DE SOIRÉE (par partie terminée, par joueur) — _soiree_points :
---   gagnant (won)                              = 3 pts (équipes : toute l'équipe gagnante)
---   perdant d'un duel (partie à 2 joueurs)     = 1 pt  (participation)
---   2e place (placement 2)                     = 2 pts
---   3e place (placement 3)                     = 1 pt
---   non gagnant avec placement 1 (égalité)     = 1 pt
---   autres                                     = 0 pt
--- Classement : points décroissants, puis victoires, puis moins de parties jouées ;
--- ex-aequo = même rang (rang « compétition » : 1, 1, 3).
--- Seules les parties terminées comptent (match_players n'existe qu'à la fin).
--- =============================================================================
-
-create index if not exists matches_soiree_finished_idx on public.matches(soiree_id) where status = 'finished';
-
-create or replace function public._soiree_points(p_won boolean, p_placement integer, p_n integer)
-returns integer language sql immutable
-as $$
-  select case
-    when p_won then 3
-    when p_n = 2 then 1
-    when p_placement = 2 then 2
-    when p_placement = 3 then 1
-    when p_placement = 1 then 1
-    else 0
-  end
-$$;
-
--- Classement brut : jsonb [{profile_id, slug, nickname, equipped_tenue, points, wins, games, rank}].
--- Inclut les membres actuels (même à 0 partie) et ceux qui ont joué puis sont partis.
-create or replace function public._soiree_standings(p_soiree_id uuid)
-returns jsonb language sql stable security definer
-set search_path = public, extensions
-as $$
-  with mp as (
-    select x.profile_id, x.won,
-           public._soiree_points(x.won, x.placement, count(*) over (partition by x.match_id)::int) as pts
-      from public.match_players x
-      join public.matches mt on mt.id = x.match_id
-     where mt.soiree_id = p_soiree_id and mt.status = 'finished'
-  ), members as (
-    select sp.profile_id from public.soiree_players sp where sp.soiree_id = p_soiree_id
-    union
-    select profile_id from mp
-  ), agg as (
-    select mb.profile_id,
-           coalesce(sum(mp.pts), 0)::int as points,
-           count(*) filter (where mp.won)::int as wins,
-           count(mp.profile_id)::int as games
-      from members mb left join mp on mp.profile_id = mb.profile_id
-     group by mb.profile_id
-  ), ranked as (
-    select a.*, rank() over (order by a.points desc, a.wins desc, a.games asc) as rk
-      from agg a
-  )
-  select coalesce(jsonb_agg(jsonb_build_object(
-           'profile_id', r.profile_id, 'slug', p.slug, 'nickname', p.nickname,
-           'equipped_tenue', p.equipped_tenue,
-           'points', r.points, 'wins', r.wins, 'games', r.games, 'rank', r.rk)
-         order by r.rk, p.sort_order), '[]'::jsonb)
-    from ranked r join public.profiles p on p.id = r.profile_id
-$$;
-
--- Classement de la soirée (membres, ou anciens joueurs d'une de ses parties).
--- → {soiree_id, status, games_played, standings:[...], winner_ids:[uuid]}
---   (winner_ids vide tant que personne n'a de point). Erreurs : soiree_not_found, not_in_soiree.
-create or replace function public.soiree_standings(p_soiree_id uuid)
-returns jsonb language plpgsql stable security definer
-set search_path = public, extensions
-as $$
-declare
-  v_me     uuid := public._require_profile();
-  v_st     jsonb;
-  v_status text;
-begin
-  select status into v_status from public.soirees where id = p_soiree_id;
-  if v_status is null then raise exception 'soiree_not_found'; end if;
-  if not (public.is_soiree_member(p_soiree_id)
-          or exists (select 1 from public.match_players x join public.matches m on m.id = x.match_id
-                      where m.soiree_id = p_soiree_id and x.profile_id = v_me)) then
-    raise exception 'not_in_soiree';
-  end if;
-  v_st := public._soiree_standings(p_soiree_id);
-  return jsonb_build_object(
-    'soiree_id', p_soiree_id, 'status', v_status,
-    'games_played', (select count(*) from public.matches where soiree_id = p_soiree_id and status = 'finished'),
-    'standings', v_st,
-    'winner_ids', coalesce((select jsonb_agg(e->'profile_id') from jsonb_array_elements(v_st) e
-                             where (e->>'rank')::int = 1 and (e->>'points')::int > 0), '[]'::jsonb));
-end $$;
-
--- Mes soirées terminées, la plus récente d'abord (50 au plus).
--- → [{id, host:{id,slug,nickname,equipped_tenue}, started_at, ended_at, duration_min, games_played,
---     players:[{profile_id,slug,nickname,equipped_tenue}], winner:{profile_id,slug,nickname,equipped_tenue,points}|null}]
-create or replace function public.my_soirees_history()
-returns jsonb language plpgsql stable security definer
-set search_path = public, extensions
-as $$
-declare
-  v_me  uuid := public._require_profile();
-  v_out jsonb;
-begin
-  select coalesce(jsonb_agg(jsonb_build_object(
-      'id', s.id,
-      'host', (select jsonb_build_object('id', h.id, 'slug', h.slug, 'nickname', h.nickname, 'equipped_tenue', h.equipped_tenue)
-                 from public.profiles h where h.id = s.host_id),
-      'started_at', coalesce(s.started_at, s.created_at),
-      'ended_at', s.ended_at,
-      'duration_min', greatest(0, round(extract(epoch from (s.ended_at - coalesce(s.started_at, s.created_at))) / 60))::int,
-      'games_played', (select count(*) from public.matches m where m.soiree_id = s.id and m.status = 'finished'),
-      'players', (select coalesce(jsonb_agg(e - 'points' - 'wins' - 'games' - 'rank'), '[]'::jsonb)
-                    from jsonb_array_elements(st.j) e),
-      'winner', (select e - 'wins' - 'games' - 'rank' from jsonb_array_elements(st.j) e
-                  where (e->>'rank')::int = 1 and (e->>'points')::int > 0 limit 1)
-    ) order by s.sort_end desc), '[]'::jsonb)
-    into v_out
-    from (
-      select so.*, coalesce(so.ended_at, so.created_at) as sort_end
-        from public.soirees so
-       where so.status = 'ended'
-         and (so.host_id = v_me
-              or exists (select 1 from public.soiree_players sp where sp.soiree_id = so.id and sp.profile_id = v_me)
-              or exists (select 1 from public.match_players x join public.matches m on m.id = x.match_id
-                          where m.soiree_id = so.id and x.profile_id = v_me))
-       order by coalesce(so.ended_at, so.created_at) desc
-       limit 50
-    ) s
-    cross join lateral (select public._soiree_standings(s.id) as j) st;
-  return v_out;
-end $$;
-
--- Détail d'une soirée où j'étais.
--- → {soiree_id, status, host, started_at, ended_at, duration_min,
---    matches:[{id, game_id, finished_at, players:int, winners:[{profile_id,slug,nickname,equipped_tenue}]}] (ordre chronologique),
---    standings:[...], winner_ids:[...]}. Erreurs : soiree_not_found, not_in_soiree.
-create or replace function public.soiree_history_detail(p_soiree_id uuid)
-returns jsonb language plpgsql stable security definer
-set search_path = public, extensions
-as $$
-declare
-  v_me uuid := public._require_profile();
-  s    public.soirees%rowtype;
-  v_st jsonb;
-begin
-  select * into s from public.soirees where id = p_soiree_id;
-  if not found then raise exception 'soiree_not_found'; end if;
-  if not (s.host_id = v_me
-          or exists (select 1 from public.soiree_players sp where sp.soiree_id = s.id and sp.profile_id = v_me)
-          or exists (select 1 from public.match_players x join public.matches m on m.id = x.match_id
-                      where m.soiree_id = s.id and x.profile_id = v_me)) then
-    raise exception 'not_in_soiree';
-  end if;
-  v_st := public._soiree_standings(s.id);
-  return jsonb_build_object(
-    'soiree_id', s.id, 'status', s.status,
-    'host', (select jsonb_build_object('id', h.id, 'slug', h.slug, 'nickname', h.nickname, 'equipped_tenue', h.equipped_tenue)
-               from public.profiles h where h.id = s.host_id),
-    'started_at', coalesce(s.started_at, s.created_at), 'ended_at', s.ended_at,
-    'duration_min', greatest(0, round(extract(epoch from (coalesce(s.ended_at, now()) - coalesce(s.started_at, s.created_at))) / 60))::int,
-    'matches', (
-      select coalesce(jsonb_agg(jsonb_build_object(
-               'id', m.id, 'game_id', m.game_id, 'finished_at', m.finished_at,
-               'players', (select count(*) from public.match_players x where x.match_id = m.id),
-               'winners', (select coalesce(jsonb_agg(jsonb_build_object(
-                                    'profile_id', p.id, 'slug', p.slug, 'nickname', p.nickname, 'equipped_tenue', p.equipped_tenue)
-                                  order by p.sort_order), '[]'::jsonb)
-                             from public.match_players x join public.profiles p on p.id = x.profile_id
-                            where x.match_id = m.id and x.won)
-             ) order by m.finished_at), '[]'::jsonb)
-        from public.matches m where m.soiree_id = s.id and m.status = 'finished'),
-    'standings', v_st,
-    'winner_ids', coalesce((select jsonb_agg(e->'profile_id') from jsonb_array_elements(v_st) e
-                             where (e->>'rank')::int = 1 and (e->>'points')::int > 0), '[]'::jsonb));
-end $$;
-
--- Profil / statistiques d'un joueur (lisible par tout joueur connecté, comme les classements).
--- → {profile:{id,slug,nickname,equipped_tenue,xp,level}, games_played, wins, win_rate (0..100), soirees,
---    favorite_game:{game_id,played}|null, best_game:{game_id,played,wins,win_rate}|null,
---    rival:{profile_id,slug,nickname,equipped_tenue,losses}|null, per_game:[{game_id,played,wins}]}
--- Jeu préféré = le plus joué. Meilleur jeu = meilleur taux de victoire parmi les jeux joués >= 3 fois,
--- sinon celui qui a le plus de victoires (>= 1 victoire exigée). Rival = adversaire qui a gagné le plus
--- de parties où je n'ai pas gagné (minimum 2). Erreur : profile_not_found.
-create or replace function public.profile_stats(p_profile_id uuid)
-returns jsonb language plpgsql stable security definer
-set search_path = public, extensions
-as $$
-declare
-  v_me     uuid := public._require_profile();
-  p        public.profiles%rowtype;
-  v_pg     jsonb;
-  v_played int;
-  v_wins   int;
-begin
-  select * into p from public.profiles where id = p_profile_id;
-  if not found then raise exception 'profile_not_found'; end if;
-
-  select coalesce(jsonb_agg(jsonb_build_object('game_id', g.game_id, 'played', g.played, 'wins', g.wins)
-                            order by g.played desc, g.wins desc, g.game_id), '[]'::jsonb),
-         coalesce(sum(g.played), 0)::int, coalesce(sum(g.wins), 0)::int
-    into v_pg, v_played, v_wins
-    from (select x.game_id, count(*)::int as played, count(*) filter (where x.won)::int as wins
-            from public.match_players x join public.matches m on m.id = x.match_id and m.status = 'finished'
-           where x.profile_id = p_profile_id
-           group by x.game_id) g;
-
-  return jsonb_build_object(
-    'profile', jsonb_build_object('id', p.id, 'slug', p.slug, 'nickname', p.nickname,
-                                   'equipped_tenue', p.equipped_tenue, 'xp', p.xp, 'level', public.level_for_xp(p.xp)),
-    'games_played', v_played,
-    'wins', v_wins,
-    'win_rate', case when v_played > 0 then round(v_wins * 100.0 / v_played)::int else 0 end,
-    'soirees', (select count(*) from (
-                  select soiree_id from public.soiree_players where profile_id = p_profile_id
-                  union
-                  select m.soiree_id from public.match_players x join public.matches m on m.id = x.match_id
-                   where x.profile_id = p_profile_id) u),
-    'favorite_game', (select jsonb_build_object('game_id', e->>'game_id', 'played', (e->>'played')::int)
-                        from jsonb_array_elements(v_pg) e limit 1),
-    'best_game', (
-      select jsonb_build_object('game_id', e->>'game_id', 'played', (e->>'played')::int, 'wins', (e->>'wins')::int,
-                                'win_rate', round((e->>'wins')::numeric * 100 / (e->>'played')::numeric)::int)
-        from jsonb_array_elements(v_pg) e
-       where (e->>'wins')::int > 0
-       order by ((e->>'played')::int >= 3) desc,
-                case when (e->>'played')::int >= 3 then (e->>'wins')::numeric / (e->>'played')::numeric else 0 end desc,
-                (e->>'wins')::int desc, (e->>'played')::int desc
-       limit 1),
-    'rival', (
-      select jsonb_build_object('profile_id', r.pid, 'slug', pr.slug, 'nickname', pr.nickname,
-                                'equipped_tenue', pr.equipped_tenue, 'losses', r.n)
-        from (select w.profile_id as pid, count(*)::int as n
-                from public.match_players me
-                join public.matches m on m.id = me.match_id and m.status = 'finished'
-                join public.match_players w on w.match_id = me.match_id and w.won and w.profile_id <> me.profile_id
-                join public.profiles gw on gw.id = w.profile_id and not gw.is_guest  -- invites exclus
-               where me.profile_id = p_profile_id and not me.won
-               group by w.profile_id
-              having count(*) >= 2
-               order by count(*) desc, w.profile_id limit 1) r
-        join public.profiles pr on pr.id = r.pid and not pr.is_guest),
-    'per_game', v_pg);
-end $$;
-
-revoke all on function public._soiree_points(boolean, integer, integer) from public, anon, authenticated;
-revoke all on function public._soiree_standings(uuid) from public, anon, authenticated;
-revoke all on function public.soiree_standings(uuid) from public, anon;
-revoke all on function public.my_soirees_history() from public, anon;
-revoke all on function public.soiree_history_detail(uuid) from public, anon;
-revoke all on function public.profile_stats(uuid) from public, anon;
-grant execute on function public.soiree_standings(uuid) to authenticated;
-grant execute on function public.my_soirees_history() to authenticated;
-grant execute on function public.soiree_history_detail(uuid) to authenticated;
-grant execute on function public.profile_stats(uuid) to authenticated;

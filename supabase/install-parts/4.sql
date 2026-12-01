@@ -1,5 +1,412 @@
 -- MORCEAU 4 / 6 — -- GÉNÉRÉ par scripts/build-sql.mjs — ne pas éditer. Idempotent. À exécuter dans l'ordre (1, puis 2…) dans Supabase > SQL Editor > Run.
 
+-- ===== games\dede-kart.sql =====
+-- =============================================================================
+-- JEU « dede-kart » (Dédé Kart, course de karts 3D, tout le monde en même temps) — idempotent.
+-- Dépend de schema.sql (game_action, start_match, finish_match).
+--
+-- Chaque téléphone simule SON kart (l'hôte simule aussi les bots) et diffuse sa
+-- position en broadcast `kart:<matchId>` (jamais en base). Le serveur ne reçoit
+-- qu'une action par TOUR BOUCLÉ : {"type":"lap","lap":n} (+ "bot":"botK" envoyé
+-- par l'hôte pour ses bots). Il vérifie l'ordre des tours et un temps minimum par
+-- tour (anti-triche minimal, jeu entre amis), puis classe et compte les points.
+--
+-- Phases : racing (go_at = feu vert) -> results (classement de la course, 15 s)
+--          -> racing (course suivante) ... -> finished.
+-- Course terminée : tous arrivés, 45 s après le 1er arrivé, ou échéance de sécurité.
+--
+-- 6 circuits (ordre de src/games/dede-kart/tracks.ts) : 0 Salon, 1 Plage, 2 Montagne,
+-- 3 Potager, 4 Supermarché, 5 Château. La course n joue le circuit (track0 + n - 1) % 6,
+-- track0 = option "track" (0..5) ou tiré au hasard.
+-- =============================================================================
+
+-- Temps minimum d'un tour (ms) par circuit : (longueur du tour - gain du raccourci) parcourue
+-- à la vitesse d'un turbo permanent, moins 10 % (un très bon tour réel dure 45 à 55 s).
+create or replace function public._dk_min_lap_ms(p_track integer)
+returns integer language sql immutable
+set search_path = public, extensions
+as $$ select (array[31000, 34000, 34000, 31000, 33000, 32000])[coalesce(p_track, 0) % 6 + 1] $$;
+
+-- Tous les karts : joueurs puis bots.
+create or replace function public._dk_racers(p_state jsonb)
+returns jsonb language sql immutable
+set search_path = public, extensions
+as $$ select coalesce(p_state->'players', '[]'::jsonb) || coalesce(p_state->'bots', '[]'::jsonb) $$;
+
+-- Lance la course n° p_race (feu vert dans p_delay secondes).
+create or replace function public._dk_new_race(p_state jsonb, p_race integer, p_delay integer)
+returns jsonb language plpgsql
+set search_path = public, extensions
+as $$
+declare
+  v_go timestamptz := now() + make_interval(secs => p_delay);
+begin
+  return p_state || jsonb_build_object(
+    'phase', 'racing',
+    'race', p_race,
+    'round', p_race,
+    'track', (coalesce((p_state->>'track0')::integer, 0) + p_race - 1) % 6,
+    'go_at', v_go,
+    'deadline', v_go + make_interval(secs => 60 + 75 * (p_state->>'laps')::integer),
+    'laps_done', '{}'::jsonb,
+    'lap_at', '{}'::jsonb,
+    'finish', '{}'::jsonb,
+    'arrival', '[]'::jsonb,
+    'hazards', '[]'::jsonb,
+    'fx', '[]'::jsonb);
+end $$;
+
+-- Auteur d'une action : le joueur, ou un bot (champ "bot"). Les bots sont conduits par
+-- le premier joueur présent (cf. Play.tsx) : n'importe quel joueur (ou l'hôte) peut agir pour eux.
+create or replace function public._dk_actor(p_state jsonb, p_actor uuid, p_is_host boolean, p_action jsonb)
+returns text language plpgsql stable
+set search_path = public, extensions
+as $$
+begin
+  if p_action ? 'bot' then
+    if not (p_is_host or (p_state->'players') ? p_actor::text) then raise exception 'not_a_player'; end if;
+    if not ((p_state->'bots') ? (p_action->>'bot')) then raise exception 'invalid_action'; end if;
+    return p_action->>'bot';
+  end if;
+  if not ((p_state->'players') ? p_actor::text) then raise exception 'not_a_player'; end if;
+  return p_actor::text;
+end $$;
+
+-- Retire boules (> 6 s), pièges posés (glue, beurre, poule : > 30 s) et effets expirés.
+create or replace function public._dk_prune(p_state jsonb)
+returns jsonb language sql stable
+set search_path = public, extensions
+as $$
+  select p_state || jsonb_build_object(
+    'hazards', coalesce((select jsonb_agg(h) from jsonb_array_elements(p_state->'hazards') h
+                          where (h->>'at')::timestamptz > now() - case when h->>'type' = 'ball'
+                                                                       then interval '6 seconds' else interval '30 seconds' end),
+                        '[]'::jsonb),
+    'fx', coalesce((select jsonb_agg(f) from jsonb_array_elements(p_state->'fx') f
+                     where (f->>'until')::timestamptz > now()), '[]'::jsonb))
+$$;
+
+-- Coordonnée envoyée par le client : nombre raisonnable, sinon erreur.
+create or replace function public._dk_num(p_v jsonb)
+returns numeric language plpgsql immutable
+set search_path = public, extensions
+as $$
+begin
+  if p_v is null or jsonb_typeof(p_v) <> 'number' or abs(p_v::text::numeric) > 5000 then
+    raise exception 'invalid_action';
+  end if;
+  return round(p_v::text::numeric, 2);
+end $$;
+
+-- Stats de fin de coupe pour les trophées (features/trophees.sql), lues dans standings[] et hits.
+-- « karts » = joueurs + bots présents dans la course.
+create or replace function public._dk_tstats(p_state jsonb, p_pl text)
+returns jsonb language sql immutable
+set search_path = public, extensions
+as $$
+  with s as (
+    select e.o, (e.v->>'track')::integer as track, e.v->'places' as pl, jsonb_array_length(e.v->'places') as nk,
+           (select x from jsonb_array_elements(e.v->'places') x where x->>'id' = p_pl limit 1) as me
+      from jsonb_array_elements(coalesce(p_state->'standings', '[]'::jsonb)) with ordinality as e(v, o)
+  ), x as (
+    select s.o, s.track, s.nk, s.me, (s.me->>'place')::integer as place, (s.me->>'time')::integer as t,
+           (select (y->>'time')::integer from jsonb_array_elements(s.pl) y where (y->>'place')::integer = 2 limit 1) as t2
+      from s where s.me is not null
+  )
+  select jsonb_build_object(
+    'last_races', count(*) filter (where nk >= 4 and place = nk),
+    'dnf', count(*) filter (where me->>'time' is null),
+    'podiums', count(*) filter (where nk >= 4 and place <= 3),
+    'hits', coalesce((p_state->'hits'->>p_pl)::integer, 0),
+    'hits_taken', coalesce((p_state->'taken'->>p_pl)::integer, 0),
+    'used_cloud', coalesce((p_state->'used'->p_pl->>'cloud')::integer, 0),
+    'used_confetti', coalesce((p_state->'used'->p_pl->>'confetti')::integer, 0),
+    'used_reverse', coalesce((p_state->'used'->p_pl->>'reverse')::integer, 0),
+    'win_track_1', count(*) filter (where place = 1 and track = 0),
+    'win_track_2', count(*) filter (where place = 1 and track = 1),
+    'win_track_3', count(*) filter (where place = 1 and track = 2),
+    'win_track_4', count(*) filter (where place = 1 and track = 3),
+    'win_track_5', count(*) filter (where place = 1 and track = 4),
+    'win_track_6', count(*) filter (where place = 1 and track = 5),
+    'comeback', (select count(*) from x a join x b on b.o = a.o - 1 where a.place = 1 and b.place > 3),
+    'big_lead', count(*) filter (where place = 1 and t is not null and (t2 is null or t2 - t >= 5000)),
+    'grand_slam', case when count(*) >= 3 and count(*) filter (where place = 1) = count(*) and max(nk) >= 4 then 1 else 0 end)
+  from x
+$$;
+
+-- Fin de la coupe : points finaux = total / nombre de courses (arrondi), classement des joueurs.
+create or replace function public._dk_finish(p_state jsonb, p_server jsonb, p_forced boolean)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v_runs    integer := greatest(1, jsonb_array_length(coalesce(p_state->'standings', '[]'::jsonb)));
+  v_last    jsonb := coalesce(p_state->'standings'->-1->'places', '[]'::jsonb);
+  v_results jsonb;
+  v_winners jsonb;
+begin
+  select jsonb_agg(jsonb_build_object(
+           'profile_id', t.pid,
+           'points', round(t.tot::numeric / v_runs)::integer,
+           'won', t.rk = 1 and t.tot > 0,
+           'placement', t.rk,
+           'stats', public._dk_tstats(p_state, t.pid))
+         order by t.rk, t.pid)
+    into v_results
+    from (select x.pid, x.tot,
+                 rank() over (order by x.tot desc, x.lastp asc) as rk
+            from (select pl as pid,
+                         coalesce((p_state->'points'->>pl)::integer, 0) as tot,
+                         coalesce((select (e->>'place')::integer from jsonb_array_elements(v_last) e
+                                    where e->>'id' = pl), 99) as lastp
+                    from jsonb_array_elements_text(p_state->'players') pl) x) t;
+
+  select coalesce(jsonb_agg(r->>'profile_id'), '[]'::jsonb) into v_winners
+    from jsonb_array_elements(v_results) r where (r->>'won')::boolean;
+
+  p_state := p_state || jsonb_build_object('phase', 'finished', 'deadline', null, 'forced', p_forced,
+                                           'winners', v_winners, 'results', v_results);
+  return jsonb_build_object('state', p_state, 'server', p_server, 'results', v_results);
+end $$;
+
+-- Fin d'une course : classement (arrivés au temps, puis tours bouclés), points, suite ou fin.
+create or replace function public._dk_end_race(p_state jsonb, p_server jsonb)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v_pts    integer[] := array[15, 12, 10, 8, 7, 6, 5, 4, 3, 2, 1, 0];
+  v_places jsonb;
+  v_points jsonb := coalesce(p_state->'points', '{}'::jsonb);
+  e        jsonb;
+begin
+  select coalesce(jsonb_agg(jsonb_build_object('id', t.rid, 'place', t.rk, 'pts', coalesce(v_pts[t.rk], 0),
+                                               'time', t.fin, 'laps', t.done) order by t.rk), '[]'::jsonb)
+    into v_places
+    from (select r.rid, r.fin, r.done,
+                 row_number() over (order by r.fin asc nulls last, r.done desc, r.lat asc nulls last, r.rid) as rk
+            from (select x as rid,
+                         (p_state->'finish'->>x)::integer as fin,
+                         coalesce((p_state->'laps_done'->>x)::integer, 0) as done,
+                         (p_state->'lap_at'->>x)::timestamptz as lat
+                    from jsonb_array_elements_text(public._dk_racers(p_state)) x) r) t;
+
+  for e in select value from jsonb_array_elements(v_places) loop
+    v_points := v_points || jsonb_build_object(e->>'id',
+                  coalesce((v_points->>(e->>'id'))::integer, 0) + (e->>'pts')::integer);
+  end loop;
+
+  p_state := p_state || jsonb_build_object(
+    'points', v_points,
+    'standings', coalesce(p_state->'standings', '[]'::jsonb)
+                 || jsonb_build_array(jsonb_build_object('race', p_state->'race', 'track', p_state->'track', 'places', v_places)));
+
+  if (p_state->>'race')::integer >= (p_state->>'races')::integer then
+    return public._dk_finish(p_state, p_server, false);
+  end if;
+  p_state := p_state || jsonb_build_object('phase', 'results', 'deadline', now() + interval '15 seconds');
+  return jsonb_build_object('state', p_state, 'server', p_server);
+end $$;
+
+-- Options : {"races": 1|3 (défaut 3), "laps": 2|3 (défaut 3), "fill": 0|6|8|12 (bots pour compléter la grille),
+--            "track": 0..5 (1er circuit ; absent ou autre valeur = tiré au hasard)}
+create or replace function public.game_dede_kart_start(p_players uuid[], p_options jsonb)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v_n     integer := coalesce(cardinality(p_players), 0);
+  v_races integer := case when p_options->>'races' = '1' then 1 else 3 end;
+  v_laps  integer := case when p_options->>'laps' = '2' then 2 else 3 end;
+  v_fill  integer := case when coalesce(p_options->>'fill', '') ~ '^\d{1,2}$' then (p_options->>'fill')::integer else 0 end;
+  v_track integer := case when coalesce(p_options->>'track', '') ~ '^[0-5]$' then (p_options->>'track')::integer
+                          else floor(random() * 6)::integer end;
+  v_bots  jsonb;
+  v_state jsonb;
+begin
+  if v_n < 2 then raise exception 'not_enough_players'; end if;
+  if v_n > 12 then raise exception 'too_many_players'; end if;
+  if v_fill not in (0, 6, 8, 12) then v_fill := 0; end if;
+
+  select coalesce(jsonb_agg('bot' || g order by g), '[]'::jsonb) into v_bots
+    from generate_series(1, greatest(0, v_fill - v_n)) g;
+
+  v_state := jsonb_build_object(
+    'game', 'dede-kart',
+    'players', to_jsonb(p_players),
+    'bots', v_bots,
+    'laps', v_laps,
+    'races', v_races,
+    'total_rounds', v_races,
+    'track0', v_track,
+    'points', '{}'::jsonb,
+    'standings', '[]'::jsonb,
+    'hits', '{}'::jsonb,
+    'hz_seq', 0,
+    'forced', false,
+    'winners', null,
+    'results', null);
+  -- 8 s : le temps que tous les téléphones chargent la 3D
+  return jsonb_build_object('state', public._dk_new_race(v_state, 1, 8), 'server', '{}'::jsonb, 'secrets', '{}'::jsonb);
+end $$;
+
+create or replace function public.game_dede_kart_action(
+  p_state jsonb, p_server jsonb, p_actor uuid, p_is_host boolean, p_action jsonb)
+returns jsonb language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v_type  text := p_action->>'type';
+  v_phase text := p_state->>'phase';
+  v_id    text;
+  v_lap   integer;
+  v_done  integer;
+  v_prev  timestamptz;
+  v_item  text;
+  v_seq   integer;
+  v_target text;
+  v_owner text;
+  v_late  boolean := p_state->>'deadline' is not null and now() >= (p_state->>'deadline')::timestamptz;
+begin
+  -- ---------------------------------------------------------------- lap
+  if v_type = 'lap' then
+    -- tour arrivé après la fin de la course : ignoré sans erreur
+    if v_phase <> 'racing' then return jsonb_build_object('state', p_state, 'server', p_server); end if;
+    if v_late then return public._dk_end_race(p_state, p_server); end if;
+    if now() < (p_state->>'go_at')::timestamptz then raise exception 'too_early'; end if;
+    v_id := public._dk_actor(p_state, p_actor, p_is_host, p_action);
+    if coalesce(p_action->>'lap', '') !~ '^\d{1,2}$' then raise exception 'invalid_action'; end if;
+    v_lap := (p_action->>'lap')::integer;
+    v_done := coalesce((p_state->'laps_done'->>v_id)::integer, 0);
+    -- doublon (réseau) ou déjà arrivé : ignoré
+    if v_lap <= v_done or (p_state->'finish') ? v_id then
+      return jsonb_build_object('state', p_state, 'server', p_server);
+    end if;
+    if v_lap <> v_done + 1 then
+      -- bot repris par un autre téléphone : compteur décalé, ignoré sans erreur
+      if p_action ? 'bot' then return jsonb_build_object('state', p_state, 'server', p_server); end if;
+      raise exception 'wrong_lap';
+    end if;
+    v_prev := coalesce((p_state->'lap_at'->>v_id)::timestamptz, (p_state->>'go_at')::timestamptz);
+    if now() - v_prev < make_interval(secs => public._dk_min_lap_ms((p_state->>'track')::integer) / 1000.0) then
+      raise exception 'too_fast';
+    end if;
+
+    p_state := p_state || jsonb_build_object(
+      'laps_done', p_state->'laps_done' || jsonb_build_object(v_id, v_lap),
+      'lap_at', p_state->'lap_at' || jsonb_build_object(v_id, now()));
+    if v_lap >= (p_state->>'laps')::integer then
+      p_state := p_state || jsonb_build_object(
+        'finish', p_state->'finish' || jsonb_build_object(v_id,
+                    floor(extract(epoch from now() - (p_state->>'go_at')::timestamptz) * 1000)::integer),
+        'arrival', p_state->'arrival' || to_jsonb(v_id));
+      if jsonb_array_length(p_state->'arrival') = 1 then
+        p_state := p_state || jsonb_build_object('deadline',
+                     least((p_state->>'deadline')::timestamptz, now() + interval '45 seconds'));
+      end if;
+      if jsonb_array_length(p_state->'arrival') >= jsonb_array_length(public._dk_racers(p_state)) then
+        return public._dk_end_race(p_state, p_server);
+      end if;
+    end if;
+    return jsonb_build_object('state', p_state, 'server', p_server);
+
+  -- ---------------------------------------------------------------- use (objet qui touche les autres)
+  -- Le tirage se fait sur le téléphone (jeu entre amis) : le serveur pose le piège /
+  -- le projectile, ou les effets sur les cibles, pour que tout le monde voie la même chose.
+  elsif v_type = 'use' then
+    if v_phase <> 'racing' or now() < (p_state->>'go_at')::timestamptz then
+      return jsonb_build_object('state', p_state, 'server', p_server);
+    end if;
+    v_id := public._dk_actor(p_state, p_actor, p_is_host, p_action);
+    v_item := p_action->>'item';
+    if v_item is null or v_item not in ('ball', 'glue', 'butter', 'hen', 'cloud', 'confetti', 'reverse', 'honk') then
+      raise exception 'invalid_action';
+    end if;
+    if (p_state->'finish') ? v_id then return jsonb_build_object('state', p_state, 'server', p_server); end if;
+    p_state := public._dk_prune(p_state);
+    v_seq := coalesce((p_state->>'hz_seq')::integer, 0);
+    if v_item in ('ball', 'glue', 'butter', 'hen') then
+      v_seq := v_seq + 1;
+      p_state := p_state || jsonb_build_object('hazards', p_state->'hazards' || jsonb_build_array(jsonb_build_object(
+        'id', v_seq, 'type', v_item, 'owner', v_id,
+        'x', public._dk_num(p_action->'x'), 'z', public._dk_num(p_action->'z'), 'h', public._dk_num(p_action->'h'),
+        'at', now())));
+    else
+      if jsonb_typeof(p_action->'targets') <> 'array' then raise exception 'invalid_action'; end if;
+      -- Trophées (Coups bas) : objets nuage / confettis / demi-tour (/ klaxon) utilisés
+      p_state := p_state || jsonb_build_object('used', coalesce(p_state->'used', '{}'::jsonb) || jsonb_build_object(v_id,
+        coalesce(p_state->'used'->v_id, '{}'::jsonb) || jsonb_build_object(v_item,
+          coalesce((p_state->'used'->v_id->>v_item)::integer, 0) + 1)));
+      for v_target in
+        select distinct t from jsonb_array_elements_text(p_action->'targets') t
+         where public._dk_racers(p_state) ? t and t <> v_id limit 11
+      loop
+        v_seq := v_seq + 1;
+        p_state := p_state || jsonb_build_object('fx', p_state->'fx' || jsonb_build_array(jsonb_build_object(
+          'id', v_seq, 'type', v_item, 'target', v_target, 'by', v_id, 'until', now() + interval '3 seconds')));
+      end loop;
+    end if;
+    return jsonb_build_object('state', p_state || jsonb_build_object('hz_seq', v_seq), 'server', p_server);
+
+  -- ---------------------------------------------------------------- hit (un kart a percuté une boule / une glue / du beurre / une poule)
+  elsif v_type = 'hit' then
+    if v_phase <> 'racing' then return jsonb_build_object('state', p_state, 'server', p_server); end if;
+    v_id := public._dk_actor(p_state, p_actor, p_is_host, p_action);
+    if coalesce(p_action->>'hazard', '') !~ '^\d{1,6}$' then raise exception 'invalid_action'; end if;
+    select h->>'owner' into v_owner from jsonb_array_elements(p_state->'hazards') h
+     where (h->>'id')::integer = (p_action->>'hazard')::integer;
+    -- déjà retiré (deux karts dans la même flaque) : ignoré
+    if v_owner is null then return jsonb_build_object('state', p_state, 'server', p_server); end if;
+    p_state := p_state || jsonb_build_object(
+      'hazards', coalesce((select jsonb_agg(h) from jsonb_array_elements(p_state->'hazards') h
+                            where (h->>'id')::integer <> (p_action->>'hazard')::integer), '[]'::jsonb));
+    -- Trophées (Tête-à-queue) : touches subies par la victime
+    p_state := p_state || jsonb_build_object('taken', coalesce(p_state->'taken', '{}'::jsonb)
+                 || jsonb_build_object(v_id, coalesce((p_state->'taken'->>v_id)::integer, 0) + 1));
+    if v_owner <> v_id then
+      p_state := p_state || jsonb_build_object('hits', coalesce(p_state->'hits', '{}'::jsonb)
+                   || jsonb_build_object(v_owner, coalesce((p_state->'hits'->>v_owner)::integer, 0) + 1));
+    end if;
+    return jsonb_build_object('state', public._dk_prune(p_state), 'server', p_server);
+
+  -- ---------------------------------------------------------------- tick
+  elsif v_type = 'tick' then
+    if v_late and v_phase = 'racing' then return public._dk_end_race(p_state, p_server); end if;
+    if v_late and v_phase = 'results' then
+      return jsonb_build_object('state', public._dk_new_race(p_state, (p_state->>'race')::integer + 1, 6), 'server', p_server);
+    end if;
+    return jsonb_build_object('state', p_state, 'server', p_server);
+
+  -- ---------------------------------------------------------------- next (hôte, sans attendre)
+  elsif v_type = 'next' then
+    if not p_is_host then raise exception 'not_host'; end if;
+    if v_phase <> 'results' then return jsonb_build_object('state', p_state, 'server', p_server); end if;
+    return jsonb_build_object('state', public._dk_new_race(p_state, (p_state->>'race')::integer + 1, 6), 'server', p_server);
+
+  -- ---------------------------------------------------------------- end_game (hôte)
+  elsif v_type = 'end_game' then
+    if not p_is_host then raise exception 'not_host'; end if;
+    if v_phase not in ('racing', 'results') then raise exception 'wrong_phase'; end if;
+    return public._dk_finish(p_state, p_server, true);
+
+  else
+    raise exception 'unknown_action';
+  end if;
+end $$;
+
+revoke all on function public._dk_min_lap_ms(integer) from public, anon, authenticated;
+revoke all on function public._dk_racers(jsonb) from public, anon, authenticated;
+revoke all on function public._dk_actor(jsonb, uuid, boolean, jsonb) from public, anon, authenticated;
+revoke all on function public._dk_prune(jsonb) from public, anon, authenticated;
+revoke all on function public._dk_num(jsonb) from public, anon, authenticated;
+revoke all on function public._dk_new_race(jsonb, integer, integer) from public, anon, authenticated;
+revoke all on function public._dk_finish(jsonb, jsonb, boolean) from public, anon, authenticated;
+revoke all on function public._dk_tstats(jsonb, text) from public, anon, authenticated;
+revoke all on function public._dk_end_race(jsonb, jsonb) from public, anon, authenticated;
+revoke all on function public.game_dede_kart_start(uuid[], jsonb) from public, anon, authenticated;
+revoke all on function public.game_dede_kart_action(jsonb, jsonb, uuid, boolean, jsonb) from public, anon, authenticated;
+
+
 -- ===== games\dede-party.sql =====
 -- =============================================================================
 -- JEU « dede-party » (Dédé Party, 5 plateaux) — idempotent.
@@ -3535,821 +3942,3 @@ revoke all on function public.game_echecs_board_auto(jsonb, jsonb, text) from pu
 revoke all on function public.game_echecs_trophy_stats(jsonb, text) from public, anon, authenticated;
 revoke all on function public.game_echecs_start(uuid[], jsonb) from public, anon, authenticated;
 revoke all on function public.game_echecs_action(jsonb, jsonb, uuid, boolean, jsonb) from public, anon, authenticated;
-
-
--- ===== games\kems.sql =====
--- =============================================================================
--- JEU « kems » (Kems, le jeu de cartes de la cour de récré) — idempotent (create or replace).
--- Dépend de schema.sql (game_action, start_match, finish_match).
--- Conception : docs/superpowers/specs/2026-11-19-kems-design.md (section 10 = décisions).
---
--- 2 à 4 équipes (red, blue, green, yellow : ordre fixe) de EXACTEMENT 2 joueurs ; les autres sont
--- sur le banc (p_players hors équipes, absents de state.players : ils regardent).
--- Cartes : 4 joueurs = 32 cartes (7 -> As), 6 ou 8 joueurs = 52 cartes. Id d'une carte = valeur + couleur
--- (« 7H », « 10S », « AD »…) ; couleurs S (pique) H (coeur) D (carreau) C (trèfle).
--- Phases : signs (les équipes choisissent leur signe, « Prêt » ou 45 s) -> playing (échanges simultanés,
--- balayage du centre, KEMS / CONTRE-KEMS) -> reveal (6 s, mains retournées) -> playing … -> finished.
---
--- Secrets : les mains ne sont JAMAIS dans le state public avant la révélation. server.hands = {joueur: [4 cartes]}
--- (autoritaire) ; match_secrets[joueur] = {round, hand, square, sign_ideas, v}. state.hand_ver[joueur] augmente à
--- chaque nouvelle main (le front relit son secret). game_action verrouille la ligne du match : les échanges
--- simultanés sont sérialisés, le premier arrivé gagne (le 2e reçoit card_taken).
--- Le signe, lui, se fait dans la vraie vie : le serveur ne le connaît pas (il ne distribue que des idées).
--- =============================================================================
-
--- Mélange d'un tableau jsonb.
-create or replace function public._kems_shuffle(p jsonb)
-returns jsonb language sql volatile
-set search_path = public, extensions
-as $$ select coalesce(jsonb_agg(x order by random()), '[]'::jsonb) from jsonb_array_elements(coalesce(p, '[]'::jsonb)) x $$;
-
--- Une main de 4 cartes est-elle un carré (4 cartes de même valeur) ?
-create or replace function public._kems_square(p_hand jsonb)
-returns boolean language sql immutable
-set search_path = public, extensions
-as $$
-  select coalesce(jsonb_typeof(p_hand) = 'array' and jsonb_array_length(p_hand) = 4
-         and (select count(distinct left(c, -1)) from jsonb_array_elements_text(p_hand) c) = 1, false)
-$$;
-
--- Ajoute p_delta au compteur p_key du joueur p_pid (server.pstats).
-create or replace function public._kems_bump(p_server jsonb, p_pid text, p_key text, p_delta integer)
-returns jsonb language sql immutable
-set search_path = public, extensions
-as $$
-  select case when p_server->'pstats' ? p_pid
-    then jsonb_set(p_server, array['pstats', p_pid, p_key],
-                   to_jsonb(coalesce((p_server->'pstats'->p_pid->>p_key)::integer, 0) + p_delta))
-    else p_server end
-$$;
-
--- Idem pour les compteurs d'équipe publics (state.tstats : kems, counters, errors, countered).
-create or replace function public._kems_tbump(p_state jsonb, p_team text, p_key text, p_delta integer)
-returns jsonb language sql immutable
-set search_path = public, extensions
-as $$
-  select jsonb_set(p_state, array['tstats', p_team, p_key],
-                   to_jsonb(coalesce((p_state->'tstats'->p_team->>p_key)::integer, 0) + p_delta))
-$$;
-
--- Secret d'un joueur (main, carré, idées de signe). La version vient de state.hand_ver (déjà incrémentée).
-create or replace function public._kems_secret(p_state jsonb, p_server jsonb, p_pid text)
-returns jsonb language sql immutable
-set search_path = public, extensions
-as $$
-  select jsonb_build_object(
-    'round', (p_state->>'round')::integer,
-    'hand', coalesce(p_server->'hands'->p_pid, '[]'::jsonb),
-    'square', public._kems_square(p_server->'hands'->p_pid),
-    'sign_ideas', coalesce(p_server->'signs'->p_pid, '[]'::jsonb),
-    'v', coalesce((p_state->'hand_ver'->>p_pid)::integer, 1))
-$$;
-
--- state.deadline = prochaine échéance du tick pendant « playing » (balayage auto ou manche blanche).
-create or replace function public._kems_playing_deadline(p_state jsonb)
-returns jsonb language sql stable
-set search_path = public, extensions
-as $$
-  select p_state || jsonb_build_object('deadline', to_jsonb(least(
-    (p_state->'sweep'->>'deadline')::timestamptz, (p_state->>'round_deadline')::timestamptz)))
-$$;
-
--- Distribue la manche p_round : paquet mélangé, 4 cartes par joueur, 4 au centre. Renvoie {state, server, secrets}.
-create or replace function public._kems_deal(p_state jsonb, p_server jsonb, p_round integer)
-returns jsonb language plpgsql volatile security definer
-set search_path = public, extensions
-as $$
-declare
-  v_players text[] := array(select jsonb_array_elements_text(p_state->'players'));
-  v_n       integer := array_length(v_players, 1);
-  v_ranks   text[] := case when array_length(v_players, 1) <= 4
-                           then array['7', '8', '9', '10', 'J', 'Q', 'K', 'A']
-                           else array['2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A'] end;
-  v_deck    text[];
-  v_i       integer;
-  v_pid     text;
-  v_hands   jsonb := '{}'::jsonb;
-  v_ver     jsonb := coalesce(p_state->'hand_ver', '{}'::jsonb);
-  v_secrets jsonb := '{}'::jsonb;
-  v_sq      jsonb := '{}'::jsonb;
-begin
-  select array_agg(r || s order by random()) into v_deck
-    from unnest(v_ranks) r, unnest(array['S', 'H', 'D', 'C']) s;
-  for v_i in 1 .. v_n loop
-    v_pid := v_players[v_i];
-    v_hands := v_hands || jsonb_build_object(v_pid, to_jsonb(v_deck[(v_i - 1) * 4 + 1 : v_i * 4]));
-    v_ver := v_ver || jsonb_build_object(v_pid, coalesce((v_ver->>v_pid)::integer, 0) + 1);
-    if public._kems_square(v_hands->v_pid) then
-      p_server := public._kems_bump(p_server, v_pid, 'squares', 1);
-      v_sq := v_sq || jsonb_build_object(v_pid, p_round);
-    end if;
-  end loop;
-
-  p_state := p_state || jsonb_build_object(
-    'phase', 'playing', 'round', p_round, 'ready', '[]'::jsonb, 'hand_ver', v_ver,
-    'center', to_jsonb(v_deck[v_n * 4 + 1 : v_n * 4 + 4]),
-    'deck_count', array_length(v_deck, 1) - v_n * 4 - 4,
-    'sweep', jsonb_build_object('votes', '[]'::jsonb, 'deadline', to_jsonb(now() + interval '10 seconds')),
-    'round_deadline', to_jsonb(now() + interval '180 seconds'),
-    'feed', '[]'::jsonb, 'call', null);
-  p_state := public._kems_playing_deadline(p_state);
-  p_server := p_server || jsonb_build_object(
-    'deck', to_jsonb(v_deck[v_n * 4 + 5 : array_length(v_deck, 1)]), 'discard', '[]'::jsonb,
-    'hands', v_hands, 'round_started_at', to_jsonb(now()),
-    'sq_counted', coalesce(p_server->'sq_counted', '{}'::jsonb) || v_sq, 'last_swap', '{}'::jsonb);
-  foreach v_pid in array v_players loop
-    v_secrets := v_secrets || jsonb_build_object(v_pid, public._kems_secret(p_state, p_server, v_pid));
-  end loop;
-  return jsonb_build_object('state', p_state, 'server', p_server, 'secrets', v_secrets);
-end $$;
-
--- Balaie le centre : 4 nouvelles cartes (pioche vide -> la défausse est remélangée, sans le centre balayé).
-create or replace function public._kems_sweep(p_state jsonb, p_server jsonb)
-returns jsonb language plpgsql volatile security definer
-set search_path = public, extensions
-as $$
-declare
-  v_swept jsonb := p_state->'center';
-  v_deck  jsonb := p_server->'deck';
-  v_new   jsonb;
-  v_need  integer;
-begin
-  v_new := (select coalesce(jsonb_agg(x order by o), '[]'::jsonb) from jsonb_array_elements(v_deck) with ordinality t(x, o) where o <= 4);
-  v_deck := (select coalesce(jsonb_agg(x order by o), '[]'::jsonb) from jsonb_array_elements(v_deck) with ordinality t(x, o) where o > 4);
-  v_need := 4 - jsonb_array_length(v_new);
-  if v_need > 0 then
-    v_deck := public._kems_shuffle(p_server->'discard');
-    v_new := v_new || (select coalesce(jsonb_agg(x order by o), '[]'::jsonb) from jsonb_array_elements(v_deck) with ordinality t(x, o) where o <= v_need);
-    v_deck := (select coalesce(jsonb_agg(x order by o), '[]'::jsonb) from jsonb_array_elements(v_deck) with ordinality t(x, o) where o > v_need);
-    p_server := p_server || jsonb_build_object('discard', '[]'::jsonb);
-  end if;
-  p_server := p_server || jsonb_build_object('deck', v_deck, 'discard', (p_server->'discard') || v_swept);
-  p_state := p_state || jsonb_build_object(
-    'center', v_new, 'deck_count', jsonb_array_length(v_deck),
-    'sweeps', coalesce((p_state->>'sweeps')::integer, 0) + 1,
-    'sweep', jsonb_build_object('votes', '[]'::jsonb, 'deadline', to_jsonb(now() + interval '10 seconds')));
-  return jsonb_build_object('state', public._kems_playing_deadline(p_state), 'server', p_server);
-end $$;
-
--- Fin de partie : équipes à l'objectif = gagnantes (co-vainqueurs possibles) ; un résultat par membre d'équipe.
-create or replace function public._kems_finish(p_state jsonb, p_server jsonb)
-returns jsonb language plpgsql security definer
-set search_path = public, extensions
-as $$
-declare
-  v_results jsonb;
-  v_t       jsonb;
-  v_m       text;
-  v_target  integer := (p_state->>'target')::integer;
-begin
-  -- Poker face : victoire sans erreur de l'équipe et sans contre réussi contre elle
-  for v_t in select t from jsonb_array_elements(p_state->'teams') t where (t->>'score')::integer >= v_target loop
-    if coalesce((p_state->'tstats'->(v_t->>'id')->>'errors')::integer, 0) = 0
-       and coalesce((p_state->'tstats'->(v_t->>'id')->>'countered')::integer, 0) = 0 then
-      for v_m in select jsonb_array_elements_text(v_t->'players') loop
-        p_server := public._kems_bump(p_server, v_m, 'clean_win', 1);
-      end loop;
-    end if;
-  end loop;
-  with t as (
-    select x->>'id' as id, x->'players' as players, (x->>'score')::integer as score
-      from jsonb_array_elements(p_state->'teams') x
-  ), r as (
-    select t.*, dense_rank() over (order by score desc) as rk from t
-  )
-  select coalesce(jsonb_agg(jsonb_build_object(
-           'profile_id', m, 'points', r.score, 'won', r.score >= v_target, 'placement', r.rk,
-           'stats', coalesce(p_server->'pstats'->m, '{}'::jsonb))), '[]'::jsonb)
-    into v_results
-    from r, jsonb_array_elements_text(r.players) m;
-  p_state := p_state || jsonb_build_object('phase', 'finished', 'results', v_results, 'deadline', null,
-    'winners', (select jsonb_agg(x->>'id') from jsonb_array_elements(p_state->'teams') x where (x->>'score')::integer >= v_target));
-  return jsonb_build_object('state', p_state, 'server', p_server, 'results', v_results);
-end $$;
-
--- Fin de manche : applique p_call.deltas aux scores, retourne les mains (state.call) puis révélation ou fin de partie.
-create or replace function public._kems_end_round(p_state jsonb, p_server jsonb, p_call jsonb)
-returns jsonb language plpgsql security definer
-set search_path = public, extensions
-as $$
-declare
-  v_teams jsonb;
-begin
-  select jsonb_agg(t || jsonb_build_object('score',
-           (t->>'score')::integer + coalesce((p_call->'deltas'->>(t->>'id'))::integer, 0)) order by o)
-    into v_teams from jsonb_array_elements(p_state->'teams') with ordinality x(t, o);
-  p_call := p_call || jsonb_build_object('hands', p_server->'hands', 'round', p_state->'round',
-    'holders', (select coalesce(jsonb_agg(k), '[]'::jsonb) from jsonb_each(p_server->'hands') e(k, v) where public._kems_square(v)));
-  p_state := p_state || jsonb_build_object(
-    'teams', v_teams, 'call', p_call, 'phase', 'reveal',
-    'sweep', jsonb_build_object('votes', '[]'::jsonb, 'deadline', null),
-    'deadline', to_jsonb(now() + interval '6 seconds'));
-  if exists (select 1 from jsonb_array_elements(v_teams) t where (t->>'score')::integer >= (p_state->>'target')::integer) then
-    return public._kems_finish(p_state, p_server);
-  end if;
-  return jsonb_build_object('state', p_state, 'server', p_server);
-end $$;
-
-create or replace function public.game_kems_start(p_players uuid[], p_options jsonb)
-returns jsonb language plpgsql volatile security definer
-set search_path = public, extensions
-as $$
-declare
-  v_in      jsonb := p_options->'teams';
-  v_colors  text[] := array['red', 'blue', 'green', 'yellow'];
-  v_c       text;
-  v_k       text;
-  v_members jsonb;
-  v_teams   jsonb := '[]'::jsonb;
-  v_players jsonb := '[]'::jsonb;
-  v_seen    text[] := '{}';
-  v_m       text;
-  v_target  integer := case when p_options->>'target' in ('3', '5', '7') then (p_options->>'target')::integer else 5 end;
-  v_pool    jsonb := case when jsonb_typeof(p_options->'signs') = 'array' then p_options->'signs' else '[]'::jsonb end;
-  v_signs   jsonb := '{}'::jsonb;
-  v_ideas   jsonb;
-  v_pstats  jsonb := '{}'::jsonb;
-  v_tstats  jsonb := '{}'::jsonb;
-  v_ver     jsonb := '{}'::jsonb;
-  v_secrets jsonb := '{}'::jsonb;
-  v_bench   jsonb;
-  v_state   jsonb;
-  v_server  jsonb;
-begin
-  if v_in is null or jsonb_typeof(v_in) <> 'object' then raise exception 'invalid_teams'; end if;
-  for v_k in select jsonb_object_keys(v_in) loop
-    if not (v_k = any(v_colors)) then raise exception 'invalid_teams'; end if;
-  end loop;
-  foreach v_c in array v_colors loop
-    continue when not (v_in ? v_c);
-    v_members := v_in->v_c;
-    if jsonb_typeof(v_members) <> 'array' or jsonb_array_length(v_members) <> 2 then raise exception 'invalid_teams'; end if;
-    for v_m in select jsonb_array_elements_text(v_members) loop
-      if v_m = any(v_seen) or not (v_m::uuid = any(p_players)) then raise exception 'invalid_teams'; end if;
-      v_seen := v_seen || v_m;
-    end loop;
-    v_teams := v_teams || jsonb_build_array(jsonb_build_object('id', v_c, 'players', v_members, 'score', 0));
-    v_players := v_players || v_members;
-    v_tstats := v_tstats || jsonb_build_object(v_c, jsonb_build_object('kems', 0, 'counters', 0, 'errors', 0, 'countered', 0));
-    -- 3 idées de signe par équipe, les mêmes pour les deux coéquipiers
-    select coalesce(jsonb_agg(left(x, 80)), '[]'::jsonb) into v_ideas
-      from (select x from jsonb_array_elements_text(v_pool) x where btrim(x) <> '' order by random() limit 3) q;
-    for v_m in select jsonb_array_elements_text(v_members) loop
-      v_signs := v_signs || jsonb_build_object(v_m, v_ideas);
-    end loop;
-  end loop;
-  if jsonb_array_length(v_teams) not between 2 and 4 then raise exception 'invalid_teams'; end if;
-
-  for v_m in select jsonb_array_elements_text(v_players) loop
-    v_pstats := v_pstats || jsonb_build_object(v_m, jsonb_build_object(
-      'false_kems', 0, 'countered', 0, 'false_counters', 0, 'squares', 0, 'team_kems', 0,
-      'counters_ok', 0, 'fast_kems', 0, 'clean_win', 0, 'double_kems', 0));
-    v_ver := v_ver || jsonb_build_object(v_m, 1);
-  end loop;
-  select coalesce(jsonb_agg(to_jsonb(p) order by o), '[]'::jsonb) into v_bench
-    from unnest(p_players) with ordinality t(p, o) where not (p::text = any(v_seen));
-
-  v_state := jsonb_build_object(
-    'game', 'kems', 'phase', 'signs', 'players', v_players, 'bench', v_bench, 'round', 0, 'target', v_target,
-    'teams', v_teams, 'ready', '[]'::jsonb, 'center', '[]'::jsonb, 'deck_count', 0,
-    'sweep', jsonb_build_object('votes', '[]'::jsonb, 'deadline', null), 'round_deadline', null,
-    'deadline', to_jsonb(now() + interval '45 seconds'), 'feed', '[]'::jsonb, 'swaps', 0, 'sweeps', 0,
-    'hand_ver', v_ver, 'call', null, 'tstats', v_tstats);
-  v_server := jsonb_build_object('signs', v_signs, 'pstats', v_pstats, 'hands', '{}'::jsonb, 'deck', '[]'::jsonb,
-    'discard', '[]'::jsonb, 'sq_counted', '{}'::jsonb, 'last_swap', '{}'::jsonb);
-  for v_m in select jsonb_array_elements_text(v_players) loop
-    v_secrets := v_secrets || jsonb_build_object(v_m, public._kems_secret(v_state, v_server, v_m));
-  end loop;
-  return jsonb_build_object('state', v_state, 'server', v_server, 'secrets', v_secrets);
-end $$;
-
-create or replace function public.game_kems_action(
-  p_state jsonb, p_server jsonb, p_actor uuid, p_is_host boolean, p_action jsonb)
-returns jsonb language plpgsql security definer
-set search_path = public, extensions
-as $$
-declare
-  v_type    text := p_action->>'type';
-  v_phase   text := p_state->>'phase';
-  v_me      text := p_actor::text;
-  v_team    jsonb;
-  v_partner text;
-  v_n       integer := jsonb_array_length(p_state->'players');
-  v_unchanged jsonb := jsonb_build_object('state', p_state, 'server', p_server);
-  v_give    text;
-  v_take    text;
-  v_hand    jsonb;
-  v_ms      bigint;
-  v_votes   jsonb;
-  v_res     jsonb;
-  v_call    jsonb;
-  v_deltas  jsonb;
-  v_tid     text;
-  v_target  jsonb;
-  v_others  text[];
-  v_ok      boolean;
-  v_double  boolean;
-  v_m       text;
-  v_ver     jsonb;
-  v_started timestamptz;
-begin
-  select t into v_team from jsonb_array_elements(p_state->'teams') t where t->'players' ? v_me;
-  if v_team is not null then
-    select x into v_partner from jsonb_array_elements_text(v_team->'players') x where x <> v_me limit 1;
-  end if;
-
-  -- ---------------------------------------------------------------- ready
-  if v_type = 'ready' then
-    if v_phase <> 'signs' then return v_unchanged; end if;
-    if v_team is null then raise exception 'not_in_match'; end if;
-    if not ((p_state->'ready') ? v_me) then
-      p_state := p_state || jsonb_build_object('ready', (p_state->'ready') || to_jsonb(v_me));
-    end if;
-    if jsonb_array_length(p_state->'ready') >= v_n then return public._kems_deal(p_state, p_server, 1); end if;
-    return jsonb_build_object('state', p_state, 'server', p_server);
-
-  -- ---------------------------------------------------------------- swap {give, take} (identifiants de cartes)
-  elsif v_type = 'swap' then
-    if v_phase <> 'playing' then return v_unchanged; end if;
-    if v_team is null then raise exception 'not_in_match'; end if;
-    if jsonb_typeof(p_action->'give') <> 'string' or jsonb_typeof(p_action->'take') <> 'string' then raise exception 'invalid_action'; end if;
-    v_give := p_action->>'give';
-    v_take := p_action->>'take';
-    -- double appui : un échange du même joueur moins de 250 ms après le précédent est ignoré
-    v_ms := (extract(epoch from clock_timestamp()) * 1000)::bigint;
-    if v_ms - coalesce((p_server->'last_swap'->>v_me)::bigint, 0) < 250 then return v_unchanged; end if;
-    v_hand := p_server->'hands'->v_me;
-    if not (v_hand ? v_give) then raise exception 'not_in_hand'; end if;
-    if not ((p_state->'center') ? v_take) then raise exception 'card_taken'; end if;
-    v_hand := (select jsonb_agg(case when c = v_give then v_take else c end order by o) from jsonb_array_elements_text(v_hand) with ordinality t(c, o));
-    p_state := p_state || jsonb_build_object(
-      'center', (select jsonb_agg(case when c = v_take then v_give else c end order by o) from jsonb_array_elements_text(p_state->'center') with ordinality t(c, o)),
-      'swaps', coalesce((p_state->>'swaps')::integer, 0) + 1,
-      'feed', (jsonb_build_array(jsonb_build_object('n', coalesce((p_state->>'swaps')::integer, 0) + 1, 'by', v_me, 'took', v_take, 'gave', v_give))
-               || (p_state->'feed')) - 6,
-      'sweep', jsonb_build_object('votes', '[]'::jsonb, 'deadline', to_jsonb(now() + interval '10 seconds')),
-      'hand_ver', (p_state->'hand_ver') || jsonb_build_object(v_me, coalesce((p_state->'hand_ver'->>v_me)::integer, 0) + 1));
-    p_state := public._kems_playing_deadline(p_state);
-    p_server := p_server || jsonb_build_object(
-      'hands', (p_server->'hands') || jsonb_build_object(v_me, v_hand),
-      'last_swap', coalesce(p_server->'last_swap', '{}'::jsonb) || jsonb_build_object(v_me, v_ms));
-    -- carré réuni : compté une fois par manche
-    if public._kems_square(v_hand) and (p_server->'sq_counted'->>v_me) is distinct from (p_state->>'round') then
-      p_server := public._kems_bump(p_server, v_me, 'squares', 1);
-      p_server := p_server || jsonb_build_object('sq_counted', (p_server->'sq_counted') || jsonb_build_object(v_me, (p_state->>'round')::integer));
-    end if;
-    return jsonb_build_object('state', p_state, 'server', p_server,
-                              'secrets', jsonb_build_object(v_me, public._kems_secret(p_state, p_server, v_me)));
-
-  -- ---------------------------------------------------------------- sweep (bascule du vote « Suivantes »)
-  elsif v_type = 'sweep' then
-    if v_phase <> 'playing' then return v_unchanged; end if;
-    if v_team is null then raise exception 'not_in_match'; end if;
-    v_votes := p_state->'sweep'->'votes';
-    if v_votes ? v_me then
-      v_votes := (select coalesce(jsonb_agg(x), '[]'::jsonb) from jsonb_array_elements_text(v_votes) x where x <> v_me);
-    else
-      v_votes := v_votes || to_jsonb(v_me);
-    end if;
-    p_state := p_state || jsonb_build_object('sweep', (p_state->'sweep') || jsonb_build_object('votes', v_votes));
-    if jsonb_array_length(v_votes) >= v_n then return public._kems_sweep(p_state, p_server); end if;
-    return jsonb_build_object('state', p_state, 'server', p_server);
-
-  -- ---------------------------------------------------------------- kems : le PARTENAIRE du détenteur du carré
-  elsif v_type = 'kems' then
-    if v_phase <> 'playing' then return v_unchanged; end if;
-    if v_team is null then raise exception 'not_in_match'; end if;
-    v_tid := v_team->>'id';
-    v_ok := public._kems_square(p_server->'hands'->v_partner);
-    if v_ok then
-      v_double := public._kems_square(p_server->'hands'->v_me);
-      v_started := (p_server->>'round_started_at')::timestamptz;
-      v_deltas := jsonb_build_object(v_tid, case when v_double then 2 else 1 end);
-      p_state := public._kems_tbump(p_state, v_tid, 'kems', 1);
-      for v_m in select jsonb_array_elements_text(v_team->'players') loop
-        p_server := public._kems_bump(p_server, v_m, 'team_kems', 1);
-        if v_double then p_server := public._kems_bump(p_server, v_m, 'double_kems', 1); end if;
-        if extract(epoch from now() - v_started) < 20 then p_server := public._kems_bump(p_server, v_m, 'fast_kems', 1); end if;
-      end loop;
-    else
-      v_double := false;
-      v_deltas := (select coalesce(jsonb_object_agg(t->>'id', 1), '{}'::jsonb) from jsonb_array_elements(p_state->'teams') t where t->>'id' <> v_tid);
-      p_state := public._kems_tbump(p_state, v_tid, 'errors', 1);
-      p_server := public._kems_bump(p_server, v_me, 'false_kems', 1);
-    end if;
-    v_call := jsonb_build_object('type', 'kems', 'by', v_me, 'team', v_tid, 'target', null, 'ok', v_ok, 'double', v_double, 'deltas', v_deltas);
-    return public._kems_end_round(p_state, p_server, v_call);
-
-  -- ---------------------------------------------------------------- counter {team} : CONTRE-KEMS
-  elsif v_type = 'counter' then
-    if v_phase <> 'playing' then return v_unchanged; end if;
-    if v_team is null then raise exception 'not_in_match'; end if;
-    v_tid := v_team->>'id';
-    v_others := array(select t->>'id' from jsonb_array_elements(p_state->'teams') t where t->>'id' <> v_tid);
-    if p_action->>'team' is null or jsonb_typeof(p_action->'team') = 'null' then
-      if array_length(v_others, 1) <> 1 then raise exception 'invalid_action'; end if;
-      v_target := to_jsonb(v_others[1]);
-    elsif (p_action->>'team') = any(v_others) then
-      v_target := to_jsonb(p_action->>'team');
-    else
-      raise exception 'invalid_action';
-    end if;
-    select t into v_res from jsonb_array_elements(p_state->'teams') t where t->>'id' = (v_target #>> '{}');
-    v_ok := exists (select 1 from jsonb_array_elements_text(v_res->'players') x where public._kems_square(p_server->'hands'->x));
-    if v_ok then
-      v_deltas := jsonb_build_object(v_tid, 1);
-      p_state := public._kems_tbump(public._kems_tbump(p_state, v_tid, 'counters', 1), v_target #>> '{}', 'countered', 1);
-      p_server := public._kems_bump(p_server, v_me, 'counters_ok', 1);
-      for v_m in select jsonb_array_elements_text(v_res->'players') loop
-        p_server := public._kems_bump(p_server, v_m, 'countered', 1);
-      end loop;
-    else
-      v_deltas := (select coalesce(jsonb_object_agg(t->>'id', 1), '{}'::jsonb) from jsonb_array_elements(p_state->'teams') t where t->>'id' <> v_tid);
-      p_state := public._kems_tbump(p_state, v_tid, 'errors', 1);
-      p_server := public._kems_bump(p_server, v_me, 'false_counters', 1);
-    end if;
-    v_call := jsonb_build_object('type', 'counter', 'by', v_me, 'team', v_tid, 'target', v_target, 'ok', v_ok, 'double', false, 'deltas', v_deltas);
-    return public._kems_end_round(p_state, p_server, v_call);
-
-  -- ---------------------------------------------------------------- tick (idempotent)
-  elsif v_type = 'tick' then
-    if v_phase = 'signs' and now() >= (p_state->>'deadline')::timestamptz then
-      return public._kems_deal(p_state, p_server, 1);
-    elsif v_phase = 'playing' then
-      if now() >= (p_state->>'round_deadline')::timestamptz then
-        -- manche blanche : on redistribue sans point
-        return public._kems_end_round(p_state, p_server, jsonb_build_object(
-          'type', 'timeout', 'by', null, 'team', null, 'target', null, 'ok', false, 'double', false, 'deltas', '{}'::jsonb));
-      elsif now() >= (p_state->'sweep'->>'deadline')::timestamptz then
-        return public._kems_sweep(p_state, p_server);
-      end if;
-    elsif v_phase = 'reveal' and now() >= (p_state->>'deadline')::timestamptz then
-      return public._kems_deal(p_state, p_server, (p_state->>'round')::integer + 1);
-    end if;
-    return v_unchanged;
-
-  -- ---------------------------------------------------------------- next (hôte : passer la révélation)
-  elsif v_type = 'next' then
-    if not p_is_host then raise exception 'not_host'; end if;
-    if v_phase <> 'reveal' then return v_unchanged; end if;
-    return public._kems_deal(p_state, p_server, (p_state->>'round')::integer + 1);
-
-  else
-    raise exception 'unknown_action';
-  end if;
-end $$;
-
-revoke all on function public._kems_shuffle(jsonb) from public, anon, authenticated;
-revoke all on function public._kems_square(jsonb) from public, anon, authenticated;
-revoke all on function public._kems_bump(jsonb, text, text, integer) from public, anon, authenticated;
-revoke all on function public._kems_tbump(jsonb, text, text, integer) from public, anon, authenticated;
-revoke all on function public._kems_secret(jsonb, jsonb, text) from public, anon, authenticated;
-revoke all on function public._kems_playing_deadline(jsonb) from public, anon, authenticated;
-revoke all on function public._kems_deal(jsonb, jsonb, integer) from public, anon, authenticated;
-revoke all on function public._kems_sweep(jsonb, jsonb) from public, anon, authenticated;
-revoke all on function public._kems_finish(jsonb, jsonb) from public, anon, authenticated;
-revoke all on function public._kems_end_round(jsonb, jsonb, jsonb) from public, anon, authenticated;
-revoke all on function public.game_kems_action(jsonb, jsonb, uuid, boolean, jsonb) from public, anon, authenticated;
-revoke all on function public.game_kems_start(uuid[], jsonb) from public, anon, authenticated;
-
-
--- ===== games\le-plus-proche.sql =====
--- =============================================================================
--- JEU « le-plus-proche » : estimations chiffrées multi-écrans
--- =============================================================================
--- Idempotent (create or replace). Contrat : src/games/le-plus-proche/types.ts.
---
--- p_options : {"duration": 30, "questions": [{id, theme, difficulty, prompt, unit?, answer:number, note?}]}
--- Les réponses de référence (answer, note) et les estimations des joueurs restent dans
--- match_server_state jusqu'à la révélation. Chaque joueur retrouve SA saisie dans son
--- secret {"round", "value", "answered": true} (rechargement de page).
---
--- Phases : question -> reveal -> question ... -> finished.
---   question : fin quand tous ont répondu (valeur ou « je ne sais pas »), à l'échéance
---              (tick) ou par l'hôte (reveal).
---   reveal   : échéance auto (animation + 10 s) puis tick -> suite ; l'hôte peut enchaîner (next).
---   Accélérateur : quand il ne manque qu'un joueur, la deadline passe à now()+8 s si elle est plus loin.
--- Toute action portant un "round" différent de la manche courante est ignorée sans erreur.
---
--- Points d'une manche : classement par écart absolu |estimation - réponse| (ex-aequo =
--- même rang, rang « sportif » : 1, 1, 3…) : rang 1 = 3 pts, rang 2 = 2 pts, rang 3 = 1 pt.
--- Bonus +5 si l'estimation est EXACTE : arrondie au nombre de décimales de la réponse de
--- référence, elle lui est égale (réponse entière 1665 : 1665 ou 1665,4 sont exactes,
--- 1666 non ; réponse 3,14 : 3,141 est exacte). Une estimation exacte compte comme
--- un écart nul pour le classement.
-
--- Valeur absolue maximale acceptée (questions et estimations) : 1e15
--- (au-delà, les nombres JS perdent leur précision entière).
-create or replace function public._lpp_num(p jsonb)
-returns numeric language plpgsql immutable
-set search_path = public, extensions
-as $$
-declare
-  v numeric;
-begin
-  if p is null or jsonb_typeof(p) <> 'number' then return null; end if;
-  v := (p #>> '{}')::numeric;
-  if abs(v) > 1e15 then return null; end if;
-  return trim_scale(round(v, 6));
-end $$;
-
--- Ouvre la manche d'index p_idx (0-based).
-create or replace function public._lpp_open(p_state jsonb, p_server jsonb, p_idx integer)
-returns jsonb language plpgsql security definer
-set search_path = public, extensions
-as $$
-declare
-  v_q   jsonb := p_server->'questions'->p_idx;
-  v_now timestamptz := now();
-begin
-  p_state := p_state || jsonb_build_object(
-    'phase', 'question',
-    'round', p_idx + 1,
-    'started_at', to_jsonb(v_now),
-    'deadline', to_jsonb(v_now + make_interval(secs => (p_state->>'duration')::integer)),
-    'question', v_q - 'answer' - 'note' - 'decimals',
-    'answered', '[]'::jsonb);
-  p_server := p_server || jsonb_build_object('answers', '{}'::jsonb);
-  return jsonb_build_object('state', p_state, 'server', p_server);
-end $$;
-
-create or replace function public.game_le_plus_proche_start(p_players uuid[], p_options jsonb)
-returns jsonb language plpgsql security definer
-set search_path = public, extensions
-as $$
-declare
-  v_in   jsonb := p_options->'questions';
-  v_dur  integer;
-  v_qs   jsonb := '[]'::jsonb;
-  e      jsonb;
-  v_ans  numeric;
-  v_zero jsonb;
-begin
-  if cardinality(p_players) < 2 then raise exception 'not_enough_players'; end if;
-  if cardinality(p_players) > 9 then raise exception 'too_many_players'; end if;
-  if v_in is null or jsonb_typeof(v_in) <> 'array' or jsonb_array_length(v_in) = 0 then
-    raise exception 'missing_questions';
-  end if;
-  begin
-    v_dur := coalesce(nullif(p_options->>'duration', '')::integer, 30);
-  exception when others then v_dur := 30;
-  end;
-  v_dur := least(greatest(v_dur, 10), 120);
-
-  for e in select value from jsonb_array_elements(v_in) with ordinality t(value, o) order by o limit 30 loop
-    v_ans := public._lpp_num(e->'answer');
-    if jsonb_typeof(e) <> 'object' or jsonb_typeof(e->'prompt') <> 'string'
-       or char_length(btrim(e->>'prompt')) = 0 or char_length(e->>'prompt') > 500
-       or v_ans is null then
-      raise exception 'invalid_questions';
-    end if;
-    v_qs := v_qs || jsonb_build_array(jsonb_build_object(
-      'id', left(coalesce(e->>'id', ''), 40),
-      'theme', left(coalesce(e->>'theme', ''), 40),
-      'difficulty', case when e->>'difficulty' in ('1', '2', '3') then (e->>'difficulty')::integer end,
-      'prompt', e->>'prompt',
-      'unit', case when jsonb_typeof(e->'unit') = 'string' and btrim(e->>'unit') <> ''
-                   then left(btrim(e->>'unit'), 30) end,
-      'answer', v_ans,
-      'decimals', least(scale(v_ans), 6),
-      'note', case when jsonb_typeof(e->'note') = 'string' and btrim(e->>'note') <> ''
-                   then left(btrim(e->>'note'), 400) end));
-  end loop;
-
-  select jsonb_object_agg(p::text, 0) into v_zero from unnest(p_players) p;
-
-  return public._lpp_open(
-    jsonb_build_object(
-      'game', 'le-plus-proche',
-      'round', 1,
-      'total_rounds', jsonb_array_length(v_qs),
-      'duration', v_dur,
-      'players', to_jsonb(p_players),
-      'scores', v_zero,
-      'exacts', v_zero,
-      'last_reveal', null,
-      'history', '[]'::jsonb,
-      'winners', null,
-      'results', null),
-    jsonb_build_object('questions', v_qs),
-    0) || jsonb_build_object('secrets', '{}'::jsonb);
-end $$;
-
--- Révélation : classement de la manche, points, publication des estimations.
-create or replace function public._lpp_reveal(p_state jsonb, p_server jsonb)
-returns jsonb language plpgsql security definer
-set search_path = public, extensions
-as $$
-declare
-  v_round   integer := (p_state->>'round')::integer;
-  v_q       jsonb := p_server->'questions'->(v_round - 1);
-  v_ans     numeric := (v_q->>'answer')::numeric;
-  v_dec     integer := coalesce((v_q->>'decimals')::integer, 0);
-  v_answers jsonb := coalesce(p_server->'answers', '{}'::jsonb);
-  v_ranking jsonb;
-  v_points  jsonb;
-  v_exact   jsonb;
-  v_reveal  jsonb;
-begin
-  with a as (
-    select key as pid, (value #>> '{}')::numeric as v
-      from jsonb_each(v_answers) where jsonb_typeof(value) = 'number'
-  ), d as (
-    select pid, v, round(v, v_dec) = v_ans as exact, abs(v - v_ans) as gap from a
-  ), r as (
-    select pid, v, exact, gap,
-           rank() over (order by case when exact then 0 else gap end) as rk
-      from d
-  )
-  select coalesce(jsonb_agg(jsonb_build_object(
-           'profile_id', pid, 'value', v, 'gap', gap, 'rank', rk, 'exact', exact,
-           'points', case rk when 1 then 3 when 2 then 2 when 3 then 1 else 0 end
-                     + case when exact then 5 else 0 end)
-         order by rk, gap, pid), '[]'::jsonb)
-    into v_ranking from r;
-
-  select coalesce(jsonb_object_agg(x->>'profile_id', (x->>'points')::integer), '{}'::jsonb)
-    into v_points from jsonb_array_elements(v_ranking) x where (x->>'points')::integer > 0;
-  select coalesce(jsonb_object_agg(x->>'profile_id', 1), '{}'::jsonb)
-    into v_exact from jsonb_array_elements(v_ranking) x where (x->>'exact')::boolean;
-
-  v_reveal := jsonb_build_object(
-    'round', v_round,
-    'question', p_state->'question',
-    'answer', v_ans,
-    'note', v_q->'note',
-    'answers', v_answers,
-    'ranking', v_ranking,
-    'points', v_points);
-
-  p_state := p_state || jsonb_build_object(
-    'phase', 'reveal',
-    -- Passage automatique à la suite : animation (~2,5 s + 0,4 s/joueur) + 10 s de lecture.
-    'deadline', to_jsonb(now() + make_interval(secs => 12.5 + 0.4 * jsonb_array_length(p_state->'players'))),
-    'scores', (select jsonb_object_agg(key, value::integer + coalesce((v_points->>key)::integer, 0))
-                 from jsonb_each_text(p_state->'scores')),
-    'exacts', (select jsonb_object_agg(key, value::integer + coalesce((v_exact->>key)::integer, 0))
-                 from jsonb_each_text(p_state->'exacts')),
-    'last_reveal', v_reveal,
-    'history', coalesce(p_state->'history', '[]'::jsonb) || jsonb_build_array(
-      v_reveal - 'points' - 'question' || jsonb_build_object(
-        'id', v_q->'id', 'theme', v_q->'theme', 'prompt', v_q->'prompt', 'unit', v_q->'unit')));
-  return jsonb_build_object('state', p_state, 'server', p_server);
-end $$;
-
--- Stats de fin de partie pour les trophées (features/trophees.sql) : tout se lit dans history[].ranking.
-create or replace function public._lpp_tstats(p_state jsonb, p_pl text)
-returns jsonb language sql immutable
-set search_path = public, extensions
-as $$
-  with h as (
-    select e.o, (e.v->>'answer')::numeric as ans, e.v->'ranking' as rk
-      from jsonb_array_elements(coalesce(p_state->'history', '[]'::jsonb)) with ordinality as e(v, o)
-  ), m as (
-    select h.o, h.ans,
-           (select r from jsonb_array_elements(h.rk) r where r->>'profile_id' = p_pl limit 1) as me,
-           jsonb_array_length(h.rk) as n,
-           (select max((r->>'rank')::integer) from jsonb_array_elements(h.rk) r) as maxrank,
-           (select count(*) from jsonb_array_elements(h.rk) r where (r->>'rank')::integer = 1) as nfirst
-      from h
-  ), x as (
-    select m.o, m.ans, m.n, m.maxrank, m.nfirst, (m.me is not null) as ans_ok,
-           coalesce((m.me->>'rank')::integer, 0) as rank, coalesce((m.me->>'points')::integer, 0) as pts,
-           coalesce((m.me->>'exact')::boolean, false) as exact,
-           (m.me->>'value')::numeric as val, (m.me->>'gap')::numeric as gap
-      from m
-  ), g1 as (
-    select x.*, x.o - row_number() over (partition by (x.pts = 0) order by x.o) as grp from x
-  ), g2 as (
-    select x.*, x.o - row_number() over (partition by (x.rank = 1) order by x.o) as grp from x
-  )
-  select jsonb_build_object(
-    'farthest', (select count(*) from x where ans_ok and n >= 3 and rank = maxrank and rank > 1),
-    'way_off', (select count(*) from x where ans_ok and ans <> 0 and (abs(val) >= 10 * abs(ans) or abs(val) <= abs(ans) / 10)),
-    'scoreless_run', coalesce((select max(c) from (select count(*) as c from g1 where pts = 0 group by grp) z), 0),
-    'closest', (select count(*) from x where rank = 1),
-    'seconds', (select count(*) from x where rank = 2),
-    'tied_closest', (select count(*) from x where rank = 1 and nfirst >= 2),
-    'near_miss', (select count(*) from x where rank = 1 and not exact and ans <> 0 and gap < abs(ans) * 0.01),
-    'scored_all', case when (select count(*) from x) >= 8 and not exists (select 1 from x where pts = 0) then 1 else 0 end,
-    'closest_run', coalesce((select max(c) from (select count(*) as c from g2 where rank = 1 group by grp) z), 0))
-$$;
-
-create or replace function public._lpp_finish(p_state jsonb, p_server jsonb)
-returns jsonb language plpgsql security definer
-set search_path = public, extensions
-as $$
-declare
-  v_max     integer;
-  v_results jsonb;
-  v_winners jsonb;
-begin
-  select coalesce(max(value::integer), 0) into v_max from jsonb_each_text(p_state->'scores');
-
-  select jsonb_agg(jsonb_build_object(
-           'profile_id', t.key,
-           'points', t.value::integer,
-           'won', v_max > 0 and t.value::integer = v_max,
-           'placement', t.r,
-           'stats', jsonb_build_object('exacts', coalesce((p_state->'exacts'->>t.key)::integer, 0))
-                    || public._lpp_tstats(p_state, t.key))
-         order by t.r, t.key)
-    into v_results
-    from (select key, value, rank() over (order by value::integer desc) as r
-            from jsonb_each_text(p_state->'scores')) t;
-
-  select coalesce(jsonb_agg(key order by key), '[]'::jsonb) into v_winners
-    from jsonb_each_text(p_state->'scores') where v_max > 0 and value::integer = v_max;
-
-  p_state := p_state || jsonb_build_object('phase', 'finished', 'deadline', null,
-                                           'winners', v_winners, 'results', v_results);
-  return jsonb_build_object('state', p_state, 'server', p_server, 'results', v_results);
-end $$;
-
-create or replace function public.game_le_plus_proche_action(
-  p_state jsonb, p_server jsonb, p_actor uuid, p_is_host boolean, p_action jsonb)
-returns jsonb language plpgsql security definer
-set search_path = public, extensions
-as $$
-declare
-  v_type     text := p_action->>'type';
-  v_phase    text := p_state->>'phase';
-  v_round    integer := (p_state->>'round')::integer;
-  v_total    integer := (p_state->>'total_rounds')::integer;
-  v_deadline timestamptz := (p_state->>'deadline')::timestamptz;
-  v_me       text := p_actor::text;
-  v_same     jsonb := jsonb_build_object('state', p_state, 'server', p_server);
-  v_val      numeric;
-  v_res      jsonb;
-begin
-  if v_type is null or v_type not in ('answer', 'reveal', 'next', 'tick') then
-    raise exception 'unknown_action';
-  end if;
-  if v_phase not in ('question', 'reveal') then return v_same; end if;
-  if p_action ? 'round' and (p_action->>'round') is distinct from (p_state->>'round') then
-    return v_same;
-  end if;
-
-  if v_type = 'tick' then
-    if v_deadline is null or now() < v_deadline then return v_same; end if;
-    if v_phase = 'question' then return public._lpp_reveal(p_state, p_server); end if;
-    if v_round >= v_total then return public._lpp_finish(p_state, p_server); end if;
-    return public._lpp_open(p_state, p_server, v_round);
-
-  elsif v_type = 'reveal' then
-    if not p_is_host then raise exception 'not_host'; end if;
-    if v_phase <> 'question' then return v_same; end if;
-    return public._lpp_reveal(p_state, p_server);
-
-  elsif v_type = 'next' then
-    if not p_is_host then raise exception 'not_host'; end if;
-    if v_phase <> 'reveal' then return v_same; end if;
-    if v_round >= v_total then return public._lpp_finish(p_state, p_server); end if;
-    return public._lpp_open(p_state, p_server, v_round);
-  end if;
-
-  -- answer : {"value": number|null, "round"} ; null = « je ne sais pas ».
-  if not (p_state->'players' ? v_me) then raise exception 'not_a_player'; end if;
-  if v_phase <> 'question' then return v_same; end if;
-  if not (p_action ? 'value') then raise exception 'invalid_number'; end if;
-  if jsonb_typeof(p_action->'value') = 'null' then
-    v_val := null;
-  elsif jsonb_typeof(p_action->'value') = 'number' then
-    v_val := public._lpp_num(p_action->'value');
-    if v_val is null then raise exception 'number_out_of_range'; end if;
-  else
-    raise exception 'invalid_number';
-  end if;
-  -- Échéance dépassée : la saisie tardive n'est pas prise, on révèle.
-  if v_deadline is not null and now() >= v_deadline then
-    return public._lpp_reveal(p_state, p_server);
-  end if;
-
-  p_server := jsonb_set(p_server, array['answers', v_me], coalesce(to_jsonb(v_val), 'null'::jsonb), true);
-  if not (p_state->'answered' ? v_me) then
-    p_state := jsonb_set(p_state, '{answered}', (p_state->'answered') || to_jsonb(v_me));
-  end if;
-
-  if not exists (select 1 from jsonb_array_elements_text(p_state->'players') pl
-                  where not (p_state->'answered' ? pl)) then
-    v_res := public._lpp_reveal(p_state, p_server);
-  else
-    -- Accélérateur : il ne manque plus qu'un joueur -> 8 s max (jamais allongé).
-    if (select count(*) from jsonb_array_elements_text(p_state->'players') pl
-         where not (p_state->'answered' ? pl)) = 1
-       and v_deadline > now() + interval '8 seconds' then
-      p_state := p_state || jsonb_build_object('deadline', to_jsonb(now() + interval '8 seconds'));
-    end if;
-    v_res := jsonb_build_object('state', p_state, 'server', p_server);
-  end if;
-  return v_res || jsonb_build_object('secrets', jsonb_build_object(v_me, jsonb_build_object(
-    'round', v_round, 'value', v_val, 'answered', true)));
-end $$;
-
-revoke all on function public._lpp_num(jsonb) from public, anon, authenticated;
-revoke all on function public._lpp_open(jsonb, jsonb, integer) from public, anon, authenticated;
-revoke all on function public._lpp_reveal(jsonb, jsonb) from public, anon, authenticated;
-revoke all on function public._lpp_finish(jsonb, jsonb) from public, anon, authenticated;
-revoke all on function public._lpp_tstats(jsonb, text) from public, anon, authenticated;
-revoke all on function public.game_le_plus_proche_start(uuid[], jsonb) from public, anon, authenticated;
-revoke all on function public.game_le_plus_proche_action(jsonb, jsonb, uuid, boolean, jsonb) from public, anon, authenticated;

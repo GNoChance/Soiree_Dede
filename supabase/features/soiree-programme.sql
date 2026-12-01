@@ -109,7 +109,7 @@ begin
               where v.soiree_id = p_soiree_id and v.status in ('open', 'tie') and v.stopped_at is null) then
     raise exception 'vote_in_progress';
   end if;
-  if p_style is null or p_style not in ('culture', 'famille', 'bluff', 'duels', 'tout') then
+  if p_style is null or p_style not in ('culture', 'famille', 'bluff', 'duels', 'tout', 'survie') then
     raise exception 'invalid_style';
   end if;
   v_ids := array(select x from (select x, min(o) as o from unnest(coalesce(p_game_ids, '{}')) with ordinality t(x, o)
