@@ -39,14 +39,15 @@ function SoireeVote({ soiree, meId }: { soiree: ActiveSoireeJson; meId: string }
   const inSalon = useActiveSoireesStore((s) => s.viewing?.soireeId === soiree.id && s.viewing.kind === 'salon')
   if (inSalon) return null
   const isHost = soiree.host_id === meId
-  return <VoteLayer vote={vote} intro={vote?.style === 'survie' ? <LiveSurviePoster soireeId={soiree.id} byId={byId} /> : undefined} onVote={keep} onGoSalon={isHost ? () => navigate(`/soiree/${soiree.id}`) : undefined} meId={meId} isHost={isHost} hostName={soiree.host?.nickname ?? 'L’hôte'} playerIds={soiree.player_ids} players={byId} />
+  return <VoteLayer vote={vote} intro={vote?.style === 'survie' && !vote.stopped_at ? <LiveSurviePoster soireeId={soiree.id} byId={byId} voteCreatedAt={vote.created_at} /> : undefined} onVote={keep} onGoSalon={isHost ? () => navigate(`/soiree/${soiree.id}`) : undefined} meId={meId} isHost={isHost} hostName={soiree.host?.nickname ?? 'L’hôte'} playerIds={soiree.player_ids} players={byId} />
 }
 
 /** Carte de vote d'une soirée (ouverte, ou annonce d'un vote vu ouvert puis clos) ; masquée une fois fermée par l'utilisateur. */
 /** Affiche du match Survie (lit la Survie en direct) : seulement monté pour un vote de style 'survie'. */
-function LiveSurviePoster({ soireeId, byId }: { soireeId: string; byId: Record<string, PlayerInfo> }) {
+function LiveSurviePoster({ soireeId, byId, voteCreatedAt }: { soireeId: string; byId: Record<string, PlayerInfo>; voteCreatedAt: string }) {
   const { survie } = useSurvie(soireeId)
-  return survie ? <SurviePoster survie={survie} byId={byId} /> : null
+  // Le vote doit appartenir à la Survie en cours (pas à une précédente).
+  return survie && Date.parse(voteCreatedAt) >= Date.parse(survie.created_at) ? <SurviePoster survie={survie} byId={byId} /> : null
 }
 
 export function VoteLayer({ vote, launched, ...rest }: { vote: GameVote | null; launched?: boolean; intro?: ReactNode; onVote?: (v: GameVote) => void; onGoSalon?: () => void; meId: string; isHost: boolean; hostName: string; playerIds: string[]; players: Record<string, PlayerInfo> }) {

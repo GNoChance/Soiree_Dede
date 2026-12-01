@@ -131,11 +131,13 @@ export function SoireePage() {
   const [starterOpen, setStarterOpen] = useState(false)
   const sv = useSurvieSalon(id ?? null, keepVote)
   const survieVote = vote?.style === 'survie'
+  /** Vote Survie de la Survie en cours (pas celui d'une Survie précédente, arrêtée ou non lancée). */
+  const survieVoteOk = Boolean(survieVote && vote && sv.survie && !vote.stopped_at && Date.parse(vote.created_at) >= Date.parse(sv.survie.created_at))
   const programmeActive = Boolean(vote && !survieVote && !vote.stopped_at)
   // Gagnant en attente : dernier vote clos avec gagnant, pas arrêté, et aucune partie de la soirée créée depuis.
   // Un vote Survie n'est valable que si la Survie tourne encore et que son match attend (pas de partie liée).
   const pendingWinner =
-    vote && vote.status === 'closed' && vote.winner && !vote.stopped_at && soireeMatches && !match && !launching && !soireeMatches.some((m) => m.created_at >= vote.created_at) && (!survieVote || (sv.cur && !sv.cur.match_id))
+    vote && vote.status === 'closed' && vote.winner && !vote.stopped_at && soireeMatches && !match && !launching && !soireeMatches.some((m) => m.created_at >= vote.created_at) && (!survieVote || (survieVoteOk && sv.cur && !sv.cur.match_id))
       ? vote.winner
       : null
   const canLaunch = isHost && !scenario && !match && !launching
@@ -333,7 +335,7 @@ export function SoireePage() {
           meId={meId}
           isHost={isHost}
           busy={sv.busy || Boolean(match) || Boolean(launching)}
-          pendingWinner={survieVote ? pendingWinner : null}
+          pendingWinner={survieVoteOk ? pendingWinner : null}
           onLaunchWinner={() => pendingWinner && vote && launchWinner(pendingWinner, vote.id, true)}
           onNext={() => void sv.next()}
           onStop={() => void sv.stop()}
@@ -430,13 +432,12 @@ export function SoireePage() {
           byId={byId}
           meId={meId}
           onStart={async (ids) => {
-            await sv.start(ids)
-            setStarterOpen(false)
+            if (await sv.start(ids)) setStarterOpen(false)
           }}
         />
       )}
       {sv.crowningOpen && sv.survie && <SurvieCrowning survie={sv.survie} byId={byId} meId={meId} onClose={sv.closeCrowning} />}
-      {!launching && !ended && !match && <VoteLayer intro={survieVote && sv.survie ? <SurviePoster survie={sv.survie} byId={byId} /> : undefined} vote={vote} onVote={keepVote} launched={Boolean(vote && soireeMatches?.some((m) => m.created_at >= vote.created_at))} meId={meId} isHost={isHost} hostName={playerOrPlaceholder(byId, soiree.host_id).nickname} playerIds={playerIds} players={byId} />}
+      {!launching && !ended && !match && <VoteLayer intro={survieVoteOk && sv.survie ? <SurviePoster survie={sv.survie} byId={byId} /> : undefined} vote={vote} onVote={keepVote} launched={Boolean(vote && soireeMatches?.some((m) => m.created_at >= vote.created_at))} meId={meId} isHost={isHost} hostName={playerOrPlaceholder(byId, soiree.host_id).nickname} playerIds={playerIds} players={byId} />}
       {wheel && !launching && !ended && (
         <GameWheel
           spin={wheel}
@@ -820,6 +821,13 @@ function HostPanel({ soireeId, playerIds, byId, meId, busy, launchReq, hostName,
 
   // « Lancer ce jeu » depuis la roue : on sélectionne le jeu puis on ouvre les pronostics au rendu suivant.
   const survieExcl = useRef(false)
+  // La Survie ne tourne plus : on lève les exclusions qu'elle a posées.
+  useEffect(() => {
+    if (!survieRunning && survieExcl.current) {
+      survieExcl.current = false
+      setExcluded(new Set())
+    }
+  }, [survieRunning])
   const [pendingStart, setPendingStart] = useState<string | null>(null)
   const beginRef = useRef(beginPronos)
   useEffect(() => {
