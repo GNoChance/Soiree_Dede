@@ -15,6 +15,7 @@ export const definition: GameDefinition = {
   color: '#8B5CF6',
   minPlayers: 3,
   maxPlayers: 9,
+  styles: ['bluff'],
   rules: 'Chacun reçoit un mot secret, mais l’infiltré a un mot voisin. Décrivez le vôtre à l’oral en un mot, puis votez pour éliminer le suspect.',
   Play,
   Options: UndercoverOptions,

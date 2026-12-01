@@ -15,6 +15,7 @@ export const definition: GameDefinition = {
   color: '#FF8FA3',
   minPlayers: 3,
   maxPlayers: 9,
+  styles: ['famille', 'bluff'],
   rules: 'Une question s’affiche : chacun désigne en secret le joueur qui y correspond le mieux. 1 point si tu votes comme la majorité !',
   Play,
   tv: true,

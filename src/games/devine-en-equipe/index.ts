@@ -16,6 +16,7 @@ export const definition: GameDefinition = {
   color: '#FF8FA3',
   minPlayers: 4,
   maxPlayers: 9,
+  styles: ['culture'],
   rules:
     'Deux équipes s’affrontent sur une pioche de mots, en 3 manches : on décrit, puis un seul mot d’indice, puis on mime. Chacun son tour, l’orateur a quelques secondes pour faire deviner un max de mots à son équipe… pendant que les adversaires surveillent la triche !',
   Play,

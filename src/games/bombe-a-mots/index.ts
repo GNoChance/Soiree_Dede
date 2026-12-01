@@ -16,6 +16,7 @@ export const definition: GameDefinition = {
   color: '#EF476F',
   minPlayers: 2,
   maxPlayers: 9,
+  styles: ['culture'],
   rules:
     'La bombe tourne autour de la table : quand elle est sur toi, tape un mot qui contient la syllabe affichée avant qu’elle explose (personne ne sait quand !). BOUM = une vie en moins. Utilise toutes les lettres de ton alphabet bonus pour regagner une vie. Dernier debout gagne !',
   Play,

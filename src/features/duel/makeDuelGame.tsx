@@ -1,5 +1,5 @@
 import { lazy, type ComponentType } from 'react'
-import type { BaseGameState, GameDefinition, GameOptionsProps, GamePlayProps, GameSummaryProps } from '@/games/types'
+import type { BaseGameState, GameDefinition, GameOptionsProps, GamePlayProps, GameStyle, GameSummaryProps } from '@/games/types'
 import { DuelOptions } from './DuelOptions'
 import { DUEL_DEFAULT_OPTIONS, duelHeadline, prepareDuelOptions } from './logic'
 import type { DuelBoardOptionsProps, DuelMode, DuelState } from './types'
@@ -27,6 +27,7 @@ export interface DuelGameConfig {
   rules?: string
   minPlayers?: number
   maxPlayers?: number
+  styles?: GameStyle[]
   Play: ComponentType<GamePlayProps>
   Summary?: ComponentType<GameSummaryProps>
   BoardOptions?: ComponentType<DuelBoardOptionsProps>
@@ -56,6 +57,7 @@ export function makeDuelGame(cfg: DuelGameConfig): GameDefinition {
     minPlayers: cfg.minPlayers ?? 2,
     maxPlayers: cfg.maxPlayers ?? 9,
     rules: cfg.rules,
+    styles: cfg.styles,
     Play: cfg.Play,
     Options,
     Summary: cfg.Summary ?? DefaultSummary,

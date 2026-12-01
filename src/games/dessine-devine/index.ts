@@ -16,6 +16,7 @@ export const definition: GameDefinition = {
   color: '#06D6A0',
   minPlayers: 3,
   maxPlayers: 9,
+  styles: ['famille'],
   rules: 'À tour de rôle, un joueur choisit un mot secret et le dessine sur son téléphone. Les autres tapent leurs propositions : plus tu trouves vite, plus tu marques. Le dessinateur gagne des points pour chaque joueur qui trouve.',
   Play,
   Options: DessineOptions,

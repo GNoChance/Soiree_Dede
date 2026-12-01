@@ -19,6 +19,7 @@ export const definition = makeDuelGame({
   color: '#EF476F',
   minPlayers: 2,
   maxPlayers: 9,
+  styles: ['duels'],
   rules:
     'Duel à deux sur une grille de 7 colonnes : à tour de rôle, lâche un jeton qui tombe tout en bas. Le premier qui en aligne 4 (ligne, colonne ou diagonale) gagne ; grille pleine = nul. 30 s par coup. Les autres regardent et parient sur le vainqueur !',
   Play,

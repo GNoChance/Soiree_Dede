@@ -87,6 +87,8 @@ export interface StartContext {
   playerIds: string[]
 }
 
+export type GameStyle = 'culture' | 'famille' | 'bluff' | 'duels'
+
 export interface GameDefinition {
   /** 'qui-de-nous' | 'undercover' (= p_game_id de start_match) */
   id: string
@@ -99,6 +101,8 @@ export interface GameDefinition {
   color: string
   minPlayers: number
   maxPlayers: number
+  /** Styles de soirée où ce jeu est proposé au vote (« tout » = tous, jamais stocké). */
+  styles?: GameStyle[]
   /** Règles en 2-3 phrases (salon). */
   rules?: string
   Play: ComponentType<GamePlayProps>

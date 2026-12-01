@@ -16,6 +16,7 @@ export const definition: GameDefinition = {
   color: '#10B981',
   minPlayers: 2,
   maxPlayers: 9,
+  styles: ['famille'],
   rules:
     'Lance les dés et fais le tour des villes des potes. Achète les lieux libres, réunis un quartier pour construire maisons puis hôtel, et fais payer le loyer aux autres. Gare au violon ! À la fin, la plus grosse fortune gagne.',
   Play,

@@ -18,6 +18,7 @@ export const definition: GameDefinition = {
   // seul : au moins 1 bot (option « Bots »)
   minPlayers: 1,
   maxPlayers: 8,
+  styles: ['famille'],
   rules: DP_RULES_TEXT,
   Play,
   tv: true,

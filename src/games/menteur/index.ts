@@ -16,6 +16,7 @@ export const definition: GameDefinition = {
   color: '#8B5CF6',
   minPlayers: 2,
   maxPlayers: 9,
+  styles: ['bluff'],
   rules:
     'Chacun cache 5 dés sous son gobelet. À ton tour, monte l’enchère (« 4 dés de 5 » sur toute la table, les 1 sont des jokers) ou crie « Menteur ! » : on soulève tout. Celui qui s’est trompé perd un dé. Le dernier à avoir des dés gagne.',
   Play,

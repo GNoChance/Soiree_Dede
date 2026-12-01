@@ -15,6 +15,7 @@ export const definition: GameDefinition = {
   color: '#FF8FA3',
   minPlayers: 3,
   maxPlayers: 9,
+  styles: ['bluff'],
   rules:
     'La roue désigne un joueur : il choisit ACTION ou VÉRITÉ. Les autres votent en secret pour l’une des 3 cartes proposées. Réussi (majorité de 👍) = +1 point ; refuser = un gage !',
   Play,

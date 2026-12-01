@@ -16,6 +16,7 @@ export const definition: GameDefinition = {
   color: '#FF9F43',
   minPlayers: 4,
   maxPlayers: 9,
+  styles: ['famille'],
   rules:
     'En équipes de 2, face à face. Tout le monde échange ses cartes avec celles du centre, en même temps. Dès que quelqu’un a quatre cartes identiques, il fait en douce le signe secret de son équipe : son coéquipier crie KEMS ! Un adversaire a repéré le signe ? Il crie CONTRE-KEMS ! Une erreur et ce sont les autres qui marquent.',
   Play,

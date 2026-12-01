@@ -16,6 +16,7 @@ export const definition: GameDefinition = {
   color: '#5B4B8A',
   minPlayers: LG_MIN_PLAYERS,
   maxPlayers: LG_MAX_PLAYERS,
+  styles: ['bluff'],
   rules:
     'Chacun reçoit un rôle secret. La nuit, tout le monde ferme les yeux et touche son écran : les loups choisissent une victime, les rôles spéciaux agissent en douce. Le jour, débattez puis votez pour éliminer un suspect. Le village gagne s’il élimine tous les loups ; les loups, s’ils deviennent aussi nombreux que les villageois.',
   Play,

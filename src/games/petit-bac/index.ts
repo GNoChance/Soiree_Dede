@@ -15,6 +15,7 @@ export const definition: GameDefinition = {
   color: '#B5E61D',
   minPlayers: 2,
   maxPlayers: 9,
+  styles: ['culture'],
   rules:
     'Une lettre est tirée : remplis un mot par catégorie sur ton téléphone avant la fin du chrono. Le premier qui a tout rempli peut crier STOP ! On valide ensemble (👎 pour contester) : réponse unique = 2 pts, réponse partagée = 1 pt.',
   Play,

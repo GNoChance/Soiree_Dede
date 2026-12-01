@@ -22,6 +22,7 @@ export const definition = makeDuelGame({
   color: '#2A9D8F',
   minPlayers: 2,
   maxPlayers: 9,
+  styles: ['duels'],
   rules:
     'Duel à deux, les Blancs commencent. Touche une de tes pièces : ses cases possibles s’allument, touche la case pour jouer. Mets le roi adverse échec et mat pour gagner ! Pat, 3 fois la même position, 50 coups sans prise ou plus assez de pièces : match nul. Pendule de 5 min par joueur (temps écoulé = perdu), ou 3 / 10 min, ou sans pendule (60 s par coup). Tu peux proposer nul ou abandonner. Les autres regardent et parient !',
   Play,

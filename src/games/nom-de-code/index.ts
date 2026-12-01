@@ -16,6 +16,7 @@ export const definition: GameDefinition = {
   color: '#5EE6A8',
   minPlayers: 4,
   maxPlayers: 9,
+  styles: ['culture'],
   rules:
     'En équipes, l’espion voit quels mots sont les vôtres et donne un indice d’un seul mot avec un nombre. L’équipe pose ses têtes sur les mots : la majorité dévoile. Trouvez tous vos mots avant les autres… et gare à la bombe 💣 !',
   Play,
