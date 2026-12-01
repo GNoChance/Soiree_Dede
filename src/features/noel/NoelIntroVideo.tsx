@@ -10,10 +10,11 @@ import { useNoelState, useNoelStore } from './api'
 import { introSeen, markIntroSeen, useNoelIntro } from './intro'
 
 const SRC = '/videos/noel-2026.mp4'
+const IMMERSIVE = /^\/(soiree|partie|defi|noel\/hotte|avent|solo|entrainement|album\/imprimer|onboarding|invite)/
 
 /**
  * Vidéo d'annonce de l'événement de Noël : une fois par édition et par profil, à la première ouverture
- * pendant l'événement (jamais en pleine partie, jamais pour un invité) ; rejouable depuis la page Noël.
+ * pendant l'événement (jamais en pleine partie, jamais pour un invité) ; rejouable depuis la carte et la page Noël.
  */
 export function NoelIntroVideo() {
   const profile = useSession((s) => s.profile)
@@ -25,8 +26,9 @@ export function NoelIntroVideo() {
   // Aperçu admin : jamais de lecture automatique, et la vidéo n'est pas marquée « vue » (le vrai 1er décembre reste intact).
   const preview = useNoelStore((s) => s.preview !== null)
   const [auto, setAuto] = useState(false)
-  // Lecture automatique seulement sur l'accueil : jamais au salon, en partie, en mode télé ou dans une page de jeu.
-  const onHub = useLocation().pathname === '/'
+  // Lecture automatique dès l'ouverture (ou le rechargement après « Mettre à jour »), sur n'importe quelle page calme :
+  // jamais au salon, en partie, en mode télé, au défi du jour, dans la Hotte ou le calendrier de l'Avent.
+  const onHub = !IMMERSIVE.test(useLocation().pathname)
   const [muted, setMuted] = useState(false)
   const video = useRef<HTMLVideoElement>(null)
 
