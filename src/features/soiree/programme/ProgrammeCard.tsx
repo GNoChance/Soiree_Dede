@@ -5,21 +5,28 @@ import { type GameVote } from './api'
 import { styleMeta } from './styles'
 
 /** Carte « programme » du salon : style courant, jeux déjà joués, actions de l'hôte. */
-export function ProgrammeCard({ vote, isHost, hostName, busy, onNext, onChangeStyle, onStop, playedWinners }: { vote: GameVote; isHost: boolean; hostName?: string; busy: boolean; onNext: () => void; onChangeStyle: () => void; onStop: () => void; playedWinners: string[] }) {
+export function ProgrammeCard({ vote, isHost, hostName, busy, onNext, onChangeStyle, onStop, playedIds, pendingWinner, onLaunchWinner }: { vote: GameVote; isHost: boolean; hostName?: string; busy: boolean; onNext: () => void; onChangeStyle: () => void; onStop: () => void; playedIds: string[]; pendingWinner?: string | null; onLaunchWinner?: () => void }) {
   const meta = styleMeta(vote.style)
   const open = vote.status !== 'closed'
+  const winnerGame = pendingWinner ? getGame(pendingWinner) : undefined
   return (
     <Card className="flex flex-col gap-3">
       <h2 className="text-2xl">
         {meta.emoji} Soirée {meta.label}
       </h2>
-      {playedWinners.length > 0 && (
+      {playedIds.length > 0 && (
         <p className="text-base font-semibold">
-          Déjà joués : {playedWinners.map((id) => { const g = getGame(id); return g ? `${g.emoji} ${g.name}` : id }).join(' · ')}
+          Déjà joués ce soir : {playedIds.map((id) => { const g = getGame(id); return g ? `${g.emoji} ${g.name}` : id }).join(' · ')}
         </p>
       )}
+      {winnerGame && !isHost && <p className="text-lg font-bold">{hostName ?? 'L’hôte'} va lancer {winnerGame.name}…</p>}
       {isHost ? (
         <div className="flex flex-col gap-2">
+          {winnerGame && (
+            <Button size="lg" disabled={busy} onClick={onLaunchWinner}>
+              🎉 {winnerGame.emoji} {winnerGame.name} a gagné — Lancer ▶
+            </Button>
+          )}
           <Button size="lg" disabled={busy || open} onClick={onNext}>
             Voter pour le jeu suivant ▶
           </Button>
@@ -33,7 +40,7 @@ export function ProgrammeCard({ vote, isHost, hostName, busy, onNext, onChangeSt
           </div>
         </div>
       ) : (
-        <p className="text-lg font-bold">{hostName ?? 'L’hôte'} lance le prochain vote…</p>
+        !winnerGame && <p className="text-lg font-bold">{hostName ?? 'L’hôte'} lance le prochain vote…</p>
       )}
     </Card>
   )

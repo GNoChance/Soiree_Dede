@@ -101,52 +101,63 @@ export function SoireePage() {
   const vote = useLatestGameVote(id ?? null)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [programmeBusy, setProgrammeBusy] = useState(false)
-  /** Jeux déjà joués ce soir (parties de la soirée), rechargés à chaque changement de partie. */
-  const [playedIds, setPlayedIds] = useState<string[]>([])
+  /** Parties de la soirée (hors annulées), rechargées à chaque changement de partie. */
+  const [soireeMatches, setSoireeMatches] = useState<{ game_id: string; created_at: string; aborted: boolean }[] | null>(null)
   useEffect(() => {
     if (!id) return
     let alive = true
     void supabase
       .from('matches')
-      .select('game_id')
+      .select('game_id, status, created_at, state')
       .eq('soiree_id', id)
       .then(({ data: rows }) => {
-        if (alive && rows) setPlayedIds([...new Set(rows.map((r) => r.game_id as string))])
+        if (!alive || !rows) return
+        setSoireeMatches(rows.map((r) => ({ game_id: r.game_id as string, created_at: r.created_at as string, aborted: r.status === 'lobby' || (r.state as { phase?: string } | null)?.phase === 'aborted' })))
       })
     return () => {
       alive = false
     }
   }, [id, match?.id, match?.status])
+  const playedIds = useMemo(() => [...new Set((soireeMatches ?? []).filter((m) => !m.aborted).map((m) => m.game_id))], [soireeMatches])
   const programmeActive = Boolean(vote && !vote.stopped_at)
-  // Hôte : le gagnant d'un vote vu se clore est lancé une seule fois (garde sessionStorage par id de vote).
+  // Gagnant en attente : dernier vote clos avec gagnant, pas arrêté, et aucune partie de la soirée créée depuis.
+  const pendingWinner =
+    vote && vote.status === 'closed' && vote.winner && !vote.stopped_at && soireeMatches && !match && !launching && !soireeMatches.some((m) => m.created_at >= vote.created_at) ? vote.winner : null
+  const canLaunch = isHost && !scenario && !match && !launching
+  /** Demande de lancement du gagnant (HostPanel) ; la marque sessionStorage n'est écrite que si la demande part vraiment. */
+  const launchWinner = (winner: string, voteIdNum: number, force: boolean) => {
+    if (!canLaunch) return
+    let done: string[] = []
+    try {
+      done = JSON.parse(sessionStorage.getItem('vote-launched') ?? '[]') as string[]
+    } catch {
+      /* ignoré */
+    }
+    if (!force && done.includes(String(voteIdNum))) return
+    try {
+      sessionStorage.setItem('vote-launched', JSON.stringify([...done.filter((x) => x !== String(voteIdNum)).slice(-19), String(voteIdNum)]))
+    } catch {
+      /* ignoré */
+    }
+    setLaunchReq({ id: winner, n: Date.now() })
+  }
+  // Lancement auto seulement pour un vote vu s'ouvrir dans cette session (sinon bouton dans la carte).
   const seenOpenVotes = useRef(new Set<number>())
   const voteStatus = vote?.status
   const voteId = vote?.id
-  const voteWinner = vote?.winner ?? null
-  const voteStopped = Boolean(vote?.stopped_at)
   useEffect(() => {
     if (voteId == null) return
     if (voteStatus !== 'closed') seenOpenVotes.current.add(voteId)
   }, [voteId, voteStatus])
+  const launchRef = useRef(launchWinner)
   useEffect(() => {
-    if (!isHost || voteId == null || voteStatus !== 'closed' || !voteWinner || voteStopped || !seenOpenVotes.current.has(voteId)) return
-    const t = window.setTimeout(() => {
-      let done: string[] = []
-      try {
-        done = JSON.parse(sessionStorage.getItem('vote-launched') ?? '[]') as string[]
-      } catch {
-        /* ignoré */
-      }
-      if (done.includes(String(voteId))) return
-      try {
-        sessionStorage.setItem('vote-launched', JSON.stringify([...done.slice(-19), String(voteId)]))
-      } catch {
-        /* ignoré */
-      }
-      setLaunchReq({ id: voteWinner, n: Date.now() })
-    }, ANNOUNCE_MS)
+    launchRef.current = launchWinner
+  })
+  useEffect(() => {
+    if (!pendingWinner || voteId == null || !seenOpenVotes.current.has(voteId)) return
+    const t = window.setTimeout(() => launchRef.current(pendingWinner, voteId, false), ANNOUNCE_MS)
     return () => window.clearTimeout(t)
-  }, [isHost, voteId, voteStatus, voteWinner, voteStopped])
+  }, [pendingWinner, voteId])
   const styleCount = (style: ProgrammeStyle) => GAMES.filter((g) => g.minPlayers <= playerIds.length && playerIds.length <= g.maxPlayers && (style === 'tout' || g.styles?.includes(style))).length
   const styleDisabledReason = (style: ProgrammeStyle) => (styleCount(style) < 2 ? `Pas assez de jeux pour ${playerIds.length} joueurs` : null)
   const startVote = async (style: ProgrammeStyle) => {
@@ -304,7 +315,9 @@ export function SoireePage() {
           isHost={isHost}
           hostName={playerOrPlaceholder(byId, soiree.host_id).nickname}
           busy={programmeBusy}
-          playedWinners={playedIds}
+          playedIds={playedIds}
+          pendingWinner={pendingWinner}
+          onLaunchWinner={() => pendingWinner && launchWinner(pendingWinner, vote.id, true)}
           onNext={() => void startVote(vote.style)}
           onChangeStyle={() => setPickerOpen(true)}
           onStop={() => void stopProgramme()}
