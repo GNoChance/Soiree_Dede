@@ -8601,8 +8601,7 @@ begin
   if v_done then
     update public.soiree_survies
        set losses = v.losses, out = v.out, cur = null, champion = v_champ,
-           status = case when v_champ is null and coalesce(array_length(v_w || v_l, 1), 0) = 0
-                              and not (v_last is not null and v_last ->> 'side' = 'F') then 'stopped' else 'done' end,
+           status = case when v_champ is null then 'stopped' else 'done' end,
            ranking = case when v_champ is null then '{}'::uuid[] else array[v_champ] end
                      || array(select x from unnest(v.out) with ordinality t(x, o) order by o desc),
            updated_at = now()
@@ -8819,6 +8818,150 @@ revoke all on function public.start_survie(uuid, uuid[]) from public, anon;
 revoke all on function public.stop_survie(bigint) from public, anon;
 grant execute on function public.start_survie(uuid, uuid[]) to authenticated;
 grant execute on function public.stop_survie(bigint) to authenticated;
+
+-- =====================================================================
+-- Triggers : lien de partie, résultat, départ.
+-- =====================================================================
+create or replace function public._survie_state_players(p_state jsonb)
+returns text[] language sql immutable
+set search_path = public, extensions
+as $$
+  select case jsonb_typeof(p_state -> 'players')
+    when 'array' then array(select jsonb_array_elements_text(p_state -> 'players'))
+    when 'object' then array(select jsonb_object_keys(p_state -> 'players'))
+    else '{}'::text[] end;
+$$;
+
+-- Une partie créée avec exactement les 2 combattants du match courant s'y lie.
+create or replace function public._survie_on_match_insert()
+returns trigger language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v    public.soiree_survies%rowtype;
+  v_mt jsonb;
+  v_pl text[];
+begin
+  select * into v from public.soiree_survies
+   where soiree_id = new.soiree_id and status = 'running' and cur is not null for update;
+  if not found then return new; end if;
+  v_mt := v.rounds -> (v.cur ->> 'r')::int -> 'matches' -> (v.cur ->> 'm')::int;
+  if v_mt is null or v_mt ->> 'match_id' is not null or v_mt ->> 'how' is not null then return new; end if;
+  v_pl := public._survie_state_players(new.state);
+  if coalesce(array_length(v_pl, 1), 0) <> 2
+     or not (v_mt ->> 'a' = any (v_pl)) or not (v_mt ->> 'b' = any (v_pl)) then
+    return new;
+  end if;
+  update public.soiree_survies
+     set rounds = jsonb_set(rounds, array[v.cur ->> 'r', 'matches', v.cur ->> 'm'],
+                            v_mt || jsonb_build_object('match_id', new.id, 'game_id', new.game_id)),
+         updated_at = now()
+   where id = v.id;
+  return new;
+end $$;
+
+-- Fin de la partie liée : résultat, égalité (revanche puis hasard) ou annulation.
+create or replace function public._survie_on_match_finish()
+returns trigger language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v    public.soiree_survies%rowtype;
+  v_id bigint;
+  v_mt jsonb;
+  v_a  uuid;
+  v_b  uuid;
+  ra   public.match_players%rowtype;
+  rb   public.match_players%rowtype;
+  v_ha boolean;
+  v_hb boolean;
+  v_w  uuid;
+  v_draws int;
+begin
+  select s.id into v_id from public.soiree_survies s
+   where s.soiree_id = new.soiree_id and s.status = 'running' and s.cur is not null
+     and (s.rounds -> (s.cur ->> 'r')::int -> 'matches' -> (s.cur ->> 'm')::int) ->> 'match_id' = new.id::text;
+  if v_id is null then return new; end if;
+  select * into v from public.soiree_survies where id = v_id for update;
+  v_mt := v.rounds -> (v.cur ->> 'r')::int -> 'matches' -> (v.cur ->> 'm')::int;
+  if v_mt ->> 'match_id' is distinct from new.id::text or v_mt ->> 'how' is not null then return new; end if;
+  v_a := (v_mt ->> 'a')::uuid;
+  v_b := (v_mt ->> 'b')::uuid;
+  select * into ra from public.match_players where match_id = new.id and profile_id = v_a;
+  v_ha := found;
+  select * into rb from public.match_players where match_id = new.id and profile_id = v_b;
+  v_hb := found;
+
+  if not v_ha and not v_hb then
+    -- partie annulée : le match reste à jouer
+    update public.soiree_survies
+       set rounds = jsonb_set(rounds, array[v.cur ->> 'r', 'matches', v.cur ->> 'm'],
+                              v_mt || jsonb_build_object('match_id', null, 'game_id', null, 'replay_game', null)),
+           updated_at = now()
+     where id = v.id;
+    return new;
+  end if;
+
+  if v_ha and not v_hb then v_w := v_a;
+  elsif v_hb and not v_ha then v_w := v_b;
+  elsif ra.won and not rb.won then v_w := v_a;
+  elsif rb.won and not ra.won then v_w := v_b;
+  elsif ra.placement <> rb.placement then v_w := case when ra.placement < rb.placement then v_a else v_b end;
+  elsif ra.points <> rb.points then v_w := case when ra.points > rb.points then v_a else v_b end;
+  end if;
+
+  if v_w is not null then
+    perform public._survie_record(v.id, v_w, 'win');
+    return new;
+  end if;
+
+  v_draws := coalesce((v_mt ->> 'draws')::int, 0) + 1;
+  if v_draws >= 2 then
+    update public.soiree_survies
+       set rounds = jsonb_set(rounds, array[v.cur ->> 'r', 'matches', v.cur ->> 'm'],
+                              v_mt || jsonb_build_object('draws', v_draws)),
+           updated_at = now()
+     where id = v.id;
+    perform public._survie_record(v.id, case when random() < 0.5 then v_a else v_b end, 'random');
+  else
+    update public.soiree_survies
+       set rounds = jsonb_set(rounds, array[v.cur ->> 'r', 'matches', v.cur ->> 'm'],
+                              v_mt || jsonb_build_object('draws', v_draws, 'replay_game', v_mt ->> 'game_id', 'match_id', null)),
+           updated_at = now()
+     where id = v.id;
+  end if;
+  return new;
+end $$;
+
+-- Un joueur quitte le salon : forfait des matchs en attente qui le concernent.
+create or replace function public._survie_on_leave()
+returns trigger language plpgsql security definer
+set search_path = public, extensions
+as $$
+declare
+  v_id bigint;
+begin
+  select id into v_id from public.soiree_survies
+   where soiree_id = old.soiree_id and status = 'running' for update;
+  if v_id is not null then perform public._survie_settle(v_id); end if;
+  return old;
+end $$;
+
+drop trigger if exists soiree_survies_link on public.matches;
+create trigger soiree_survies_link after insert on public.matches
+  for each row execute function public._survie_on_match_insert();
+drop trigger if exists soiree_survies_result on public.matches;
+create trigger soiree_survies_result after update of status on public.matches
+  for each row when (new.status = 'finished' and old.status is distinct from 'finished')
+  execute function public._survie_on_match_finish();
+drop trigger if exists soiree_survies_leave on public.soiree_players;
+create trigger soiree_survies_leave after delete on public.soiree_players
+  for each row execute function public._survie_on_leave();
+
+revoke all on function public._survie_state_players(jsonb) from public, anon, authenticated;
+revoke all on function public._survie_on_match_insert() from public, anon, authenticated;
+revoke all on function public._survie_on_match_finish() from public, anon, authenticated;
+revoke all on function public._survie_on_leave() from public, anon, authenticated;
 
 
 -- ===== features\spectateur.sql =====
