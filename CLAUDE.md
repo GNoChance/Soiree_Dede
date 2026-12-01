@@ -50,9 +50,12 @@ Utilisateur seul sur le projet : commits directement sur `main`.
 
 ## Règles de travail (économie de tokens)
 - Poser une question courte plutôt qu'explorer le repo à l'aveugle. Lire des extraits ciblés, ne pas réécrire un fichier entier.
-- Annoncer en début de tâche le modèle adapté (l'utilisateur switche via `/model`) :
-  - **Haiku** : petits fixes CSS/texte, ajout de skins/expressions dans les configs, git basique.
-  - **Fable** : idées de jeux, règles, textes humoristiques, prompts d'images chibi.
-  - **Sonnet** : logique d'un jeu, refactoring, state, PWA, intégration d'assets/animations.
-  - **Opus** : seulement sur demande ou bug complexe (sync temps réel, architecture).
+- Ne jamais lire les fichiers générés/énormes (`supabase/install.sql`, `install-parts/*`, `tenues-art.generated.ts`, `package-lock.json`, `dist/`, `public/chibis/`). Ne pas relire un fichier qu'on vient d'éditer. Paralléliser les appels indépendants. Filtrer les sorties de commandes (`| tail`, `--oneline`). Après 2 échecs, s'arrêter et demander.
+- Briefs aux agents : courts et précis (fichiers et lignes déjà connus), pour qu'ils n'aient rien à redécouvrir.
+- **Choix du modèle = délégation automatique** (pas besoin que l'utilisateur fasse `/model`) : la session principale confie la tâche, via l'outil Agent, au sous-agent dont le modèle convient (`.claude/agents/`) :
+  - `haiku-rapide` (**Haiku**) : petits fixes CSS/texte, ajout de skins/expressions/tenues dans les configs, découpe de planches, git basique.
+  - `fable-createur` (**Fable**) : idées de jeux, règles, textes humoristiques, questions de quiz, prompts d'images chibi.
+  - `sonnet-dev` (**Sonnet**) : logique d'un jeu, refactoring, state, PWA, intégration d'assets/animations.
+  - `opus-expert` (**Opus**) : seulement sur demande ou si `sonnet-dev` a échoué (sync temps réel, architecture).
+  - Briefer l'agent comme un collègue (but, fichiers concernés, ce qui est déjà su), puis relayer son résultat en bref à l'utilisateur. Une tâche de 1-2 appels d'outils ou une simple question : la faire directement, sans déléguer. Dire en une ligne à quel agent la tâche part.
 - Réponses courtes et directes.
