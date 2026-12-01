@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { motion, useReducedMotion } from 'framer-motion'
+import { Button } from '@/components/ui/Button'
 import { burst } from '@/components/ui/confetti'
 import { fx } from '@/lib/feedback'
 import { getGame } from '@/games/registry'
@@ -29,16 +30,17 @@ function tiedGames(vote: GameVote, playerIds: string[]): string[] {
  * Carte de vote plein écran : la bande choisit le prochain jeu parmi les candidats.
  * Tout vient du serveur (`vote`) ; ici seulement l'affichage et les actions.
  */
-export function VoteOverlay({ vote, meId, isHost, hostName, playerIds, players, onClose }: { vote: GameVote; meId: string; isHost: boolean; hostName: string; playerIds: string[]; players: Record<string, PlayerInfo>; onClose: () => void }) {
+export function VoteOverlay({ vote, meId, isHost, hostName, playerIds, players, onClose, onVote, onGoSalon }: { onVote?: (v: GameVote) => void; onGoSalon?: () => void; vote: GameVote; meId: string; isHost: boolean; hostName: string; playerIds: string[]; players: Record<string, PlayerInfo>; onClose: () => void }) {
   const reduce = useReducedMotion()
   const meta = styleMeta(vote.style)
   const left = useCountdown(vote.status === 'closed' ? null : vote.deadline)
   const games = useMemo(() => vote.game_ids.map((id) => getGame(id)).filter((g): g is GameDefinition => Boolean(g)), [vote.game_ids])
   const counts = useMemo(() => {
     const c: Record<string, number> = {}
-    for (const gid of Object.values(vote.votes)) c[gid] = (c[gid] ?? 0) + 1
+    const present = new Set(playerIds)
+    for (const [pid, gid] of Object.entries(vote.votes)) if (present.has(pid)) c[gid] = (c[gid] ?? 0) + 1
     return c
-  }, [vote.votes])
+  }, [vote.votes, playerIds])
   const tied = useMemo(() => (vote.status === 'tie' ? tiedGames(vote, playerIds) : []), [vote, playerIds])
   const [pending, setPending] = useState<string | null>(null)
   const myChoice = pending ?? vote.votes[meId] ?? null
@@ -72,14 +74,16 @@ export function VoteOverlay({ vote, meId, isHost, hostName, playerIds, players, 
     if (vote.status !== 'open' || left <= 0) return
     setPending(gameId)
     fx.tick()
-    const { error } = await castGameVote(vote.id, gameId)
+    const { vote: nv, error } = await castGameVote(vote.id, gameId)
+    if (nv) onVote?.(nv)
     setPending(null)
     // vote_closed : le résultat arrive par Realtime, pas d'erreur rouge.
     if (error && errorCode(error) !== 'vote_closed') toastError(error)
   }
   const decide = async (gameId: string) => {
     setPending(gameId)
-    const { error } = await decideGameVote(vote.id, gameId)
+    const { vote: nv, error } = await decideGameVote(vote.id, gameId)
+    if (nv) onVote?.(nv)
     setPending(null)
     if (error && errorCode(error) !== 'vote_closed') toastError(error)
   }
@@ -103,6 +107,11 @@ export function VoteOverlay({ vote, meId, isHost, hostName, playerIds, players, 
             <p className="font-display text-3xl leading-tight font-extrabold">🎉 {winner.name} !</p>
             <p className="text-sm leading-snug font-bold">{winner.tagline}</p>
             <p className="font-display font-extrabold">{isHost ? 'À toi de lancer la partie !' : `${hostName} va lancer la partie…`}</p>
+            {isHost && onGoSalon && (
+              <Button size="lg" fullWidth onClick={onGoSalon}>
+                Aller au salon
+              </Button>
+            )}
           </motion.div>
         ) : (
           <>

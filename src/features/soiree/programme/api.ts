@@ -27,8 +27,11 @@ export const decideGameVote = async (voteId: number, gameId: string) => wrap(awa
 export const stopGameVotes = async (soireeId: string) => wrap(await loose.rpc('stop_game_votes', { p_soiree_id: soireeId }))
 
 let seq = 0
-/** Dernier vote de la soirée, en direct (INSERT + UPDATE Realtime). */
-export function useLatestGameVote(soireeId: string | null): GameVote | null {
+/** Table pas encore créée (SQL non collé) : code Postgres 42P01 ou PostgREST PGRST205. */
+const isMissingTable = (e: { code?: string } | null) => e?.code === '42P01' || e?.code === 'PGRST205'
+
+/** Dernier vote de la soirée, en direct (INSERT + UPDATE Realtime) ; `keep` réinjecte un vote renvoyé par une RPC. */
+export function useLatestGameVote(soireeId: string | null): { vote: GameVote | null; keep: (v: GameVote) => void } {
   const [vote, setVote] = useState<GameVote | null>(null)
   const epoch = useRef(0) // change à chaque changement de soirée / démontage : invalide les fetchs en vol
   const live = useRef(0) // compte les événements Realtime reçus : un fetch démarré avant eux est périmé
@@ -41,22 +44,28 @@ export function useLatestGameVote(soireeId: string | null): GameVote | null {
     [soireeId],
   )
 
-  const refetch = useCallback(async () => {
-    if (!soireeId) return
+  const refetch = useCallback(async (): Promise<boolean> => {
+    if (!soireeId) return false
     const e = epoch.current
     const l = live.current
     const { data, error } = await loose.from('soiree_votes').select('*').eq('soiree_id', soireeId)
-    if (e !== epoch.current || l !== live.current) return
-    if (error || !Array.isArray(data) || !data.length) return
+    if (isMissingTable(error)) return false
+    if (e !== epoch.current || l !== live.current) return true
+    if (error || !Array.isArray(data) || !data.length) return true
     keep((data as GameVote[]).reduce((m, v) => (v.id > m.id ? v : m)))
+    return true
   }, [soireeId, keep])
 
   useEffect(() => {
     epoch.current++
     setVote(null)
     if (!soireeId) return
-    void refetch()
-    const ch = loose
+    let ch: ReturnType<typeof loose.channel> | null = null
+    let cancelled = false
+    // Table absente : on reste silencieux et on ne s'abonne pas (l'appli fonctionne comme avant).
+    void refetch().then((exists) => {
+      if (cancelled || !exists) return
+      ch = loose
       .channel(`soiree-votes:${soireeId}:${Date.now().toString(36)}:${++seq}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'soiree_votes', filter: `soiree_id=eq.${soireeId}` }, (p) => {
         const r = p.new as Partial<GameVote>
@@ -65,14 +74,16 @@ export function useLatestGameVote(soireeId: string | null): GameVote | null {
           keep(r as GameVote)
         }
       })
-    ch.subscribe()
+      ch.subscribe()
+    })
     return () => {
+      cancelled = true
       // eslint-disable-next-line react-hooks/exhaustive-deps -- compteur, pas un nœud DOM
       epoch.current++
-      void loose.removeChannel(ch)
+      if (ch) void loose.removeChannel(ch)
     }
   }, [soireeId, refetch, keep])
 
   useResync(() => void refetch())
-  return vote
+  return { vote, keep }
 }

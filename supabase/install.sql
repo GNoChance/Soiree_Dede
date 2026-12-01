@@ -8344,7 +8344,7 @@ declare
   v_ids text[];
   v_row public.soiree_votes%rowtype;
 begin
-  select * into v_s from public.soirees where id = p_soiree_id;
+  select * into v_s from public.soirees where id = p_soiree_id for update;
   if not found then raise exception 'soiree_not_found'; end if;
   if v_s.host_id <> v_me then raise exception 'not_host'; end if;
   if v_s.status = 'ended' then raise exception 'soiree_ended'; end if;
@@ -8359,7 +8359,8 @@ begin
   if p_style is null or p_style not in ('culture', 'famille', 'bluff', 'duels', 'tout') then
     raise exception 'invalid_style';
   end if;
-  v_ids := array(select distinct x from unnest(coalesce(p_game_ids, '{}')) x where x ~ '^[a-z0-9_-]{1,40}$');
+  v_ids := array(select x from (select x, min(o) as o from unnest(coalesce(p_game_ids, '{}')) with ordinality t(x, o)
+                        where x ~ '^[a-z0-9_-]{1,40}$' group by x) d order by o);
   if coalesce(array_length(v_ids, 1), 0) not between 2 and 3
      or coalesce(array_length(p_game_ids, 1), 0) <> array_length(v_ids, 1) then
     raise exception 'invalid_vote';
@@ -8440,6 +8441,7 @@ as $$
 declare
   v_me uuid := public._require_profile();
   v_v  public.soiree_votes%rowtype;
+  v_tops text[];
 begin
   select * into v_v from public.soiree_votes where id = p_vote_id for update;
   if not found then raise exception 'vote_not_found'; end if;
@@ -8447,7 +8449,10 @@ begin
     raise exception 'not_host';
   end if;
   if v_v.status <> 'tie' then raise exception 'vote_closed'; end if;
-  if p_game_id is null or not (p_game_id = any (public._game_vote_tops(p_vote_id))) then
+  v_tops := public._game_vote_tops(p_vote_id);
+  -- plus aucun votant présent : l'hôte peut choisir parmi tous les jeux proposés
+  if coalesce(array_length(v_tops, 1), 0) = 0 then v_tops := v_v.game_ids; end if;
+  if p_game_id is null or not (p_game_id = any (v_tops)) then
     raise exception 'invalid_vote';
   end if;
   update public.soiree_votes set winner = p_game_id, status = 'closed' where id = p_vote_id;

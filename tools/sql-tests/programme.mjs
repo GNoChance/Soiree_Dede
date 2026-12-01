@@ -107,6 +107,19 @@ ok('purge : 20 votes gardés pour la soirée 1', (await cnt(sid)) === 20, String
 ok('purge : autre soirée intacte', (await cnt(s2.r.id)) === 25)
 await call(0, `select public.stop_game_votes($1) r`, [sid])
 
+// --- ordre des jeux conservé + doublons retirés (item 4)
+const ord = await open(0, 'culture', ['z', 'x', 'y'])
+ok('ordre conservé', !ord.err && ord.r.game_ids.join() === 'z,x,y', JSON.stringify(ord))
+await call(0, `select public.stop_game_votes($1) r`, [sid])
+
+// --- égalité, plus aucun votant présent : n'importe quel jeu proposé (item 5)
+const g1 = (await open(0)).r.id
+await vote(0, g1, 'x'); await vote(1, g1, 'y') // tous les présents ont voté : égalité immédiate
+await db.query(`delete from public.soiree_players where soiree_id = $1 and profile_id in ($2,$3)`, [sid, A, B])
+const dz = await call(0, `select public.decide_game_vote($1,$2) r`, [g1, 'z'])
+ok('tie sans présents : decide z accepté', dz.r?.status === 'closed' && dz.r.winner === 'z', JSON.stringify(dz))
+await call(0, `select public.stop_game_votes($1) r`, [sid])
+
 // --- match en cours
 await db.query(`insert into public.matches(soiree_id, game_id, status) values ($1,'morpion','playing')`, [sid])
 ok('open pendant match : match_in_progress', has(await open(0), 'match_in_progress'))

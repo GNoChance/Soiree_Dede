@@ -43,6 +43,7 @@ import { StylePicker } from '@/features/soiree/programme/StylePicker'
 import { ProgrammeCard } from '@/features/soiree/programme/ProgrammeCard'
 import { VoteLayer } from '@/features/soiree/programme/VoteWatcher'
 import { openGameVote, stopGameVotes, useLatestGameVote } from '@/features/soiree/programme/api'
+import { serverNow } from '@/features/soiree/useServerClock'
 import { ANNOUNCE_MS } from '@/features/soiree/programme/VoteOverlay'
 import { pickCandidates, type ProgrammeStyle } from '@/features/soiree/programme/styles'
 import { ChallengeLaunchCard } from '@/features/mises/ChallengeLaunchCard'
@@ -98,7 +99,9 @@ export function SoireePage() {
   const idleDeadline = soirees.find((s) => s.id === id)?.idle_deadline ?? null
 
   // Programme « La soirée de <hôte> » : vote du prochain jeu.
-  const vote = useLatestGameVote(id ?? null)
+  const { vote, keep: keepVote } = useLatestGameVote(id ?? null)
+  // Manche de pronostics ouverte pour le jeu gagnant : le lancement se fait depuis le panneau du bas.
+  const { state: pronosTop } = usePronos(id)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [programmeBusy, setProgrammeBusy] = useState(false)
   /** Parties de la soirée (hors annulées), rechargées à chaque changement de partie. */
@@ -108,11 +111,11 @@ export function SoireePage() {
     let alive = true
     void supabase
       .from('matches')
-      .select('game_id, status, created_at, state')
+      .select('game_id, status, created_at, phase:state->>phase')
       .eq('soiree_id', id)
       .then(({ data: rows }) => {
         if (!alive || !rows) return
-        setSoireeMatches(rows.map((r) => ({ game_id: r.game_id as string, created_at: r.created_at as string, aborted: r.status === 'lobby' || (r.state as { phase?: string } | null)?.phase === 'aborted' })))
+        setSoireeMatches(rows.map((r) => ({ game_id: r.game_id as string, created_at: r.created_at as string, aborted: r.status === 'lobby' || (r as unknown as { phase: string | null }).phase === 'aborted' })))
       })
     return () => {
       alive = false
@@ -145,10 +148,11 @@ export function SoireePage() {
   const seenOpenVotes = useRef(new Set<number>())
   const voteStatus = vote?.status
   const voteId = vote?.id
+  const voteDeadline = vote?.deadline
   useEffect(() => {
     if (voteId == null) return
-    if (voteStatus !== 'closed') seenOpenVotes.current.add(voteId)
-  }, [voteId, voteStatus])
+    if (voteStatus !== 'closed' && voteDeadline && new Date(voteDeadline).getTime() > serverNow()) seenOpenVotes.current.add(voteId)
+  }, [voteId, voteStatus, voteDeadline])
   const launchRef = useRef(launchWinner)
   useEffect(() => {
     launchRef.current = launchWinner
@@ -167,7 +171,8 @@ export function SoireePage() {
       const ids = pickCandidates(GAMES, style, playerIds.length, new Set(playedIds))
       if (ids.length < 2) return toast.error(`Pas assez de jeux pour ${playerIds.length} joueurs.`)
       setPickerOpen(false)
-      const { error } = await openGameVote(id, style, ids)
+      const { vote: nv, error } = await openGameVote(id, style, ids)
+      if (nv) keepVote(nv)
       if (error) toastError(error)
     } finally {
       setProgrammeBusy(false)
@@ -317,6 +322,7 @@ export function SoireePage() {
           busy={programmeBusy}
           playedIds={playedIds}
           pendingWinner={pendingWinner}
+          pronosOpen={Boolean(pendingWinner) && pronosTop.round?.game_id === pendingWinner}
           onLaunchWinner={() => pendingWinner && launchWinner(pendingWinner, vote.id, true)}
           onNext={() => void startVote(vote.style)}
           onChangeStyle={() => setPickerOpen(true)}
@@ -387,7 +393,7 @@ export function SoireePage() {
         />
       )}
       {isHost && <StylePicker open={pickerOpen} onClose={() => setPickerOpen(false)} onPick={(st) => void startVote(st)} disabledReason={styleDisabledReason} />}
-      {!launching && !ended && !match && <VoteLayer vote={vote} meId={meId} isHost={isHost} hostName={playerOrPlaceholder(byId, soiree.host_id).nickname} playerIds={playerIds} players={byId} />}
+      {!launching && !ended && !match && <VoteLayer vote={vote} onVote={keepVote} launched={Boolean(vote && soireeMatches?.some((m) => m.created_at >= vote.created_at))} meId={meId} isHost={isHost} hostName={playerOrPlaceholder(byId, soiree.host_id).nickname} playerIds={playerIds} players={byId} />}
       {wheel && !launching && !ended && (
         <GameWheel
           spin={wheel}

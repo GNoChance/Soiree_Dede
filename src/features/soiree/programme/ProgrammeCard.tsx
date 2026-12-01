@@ -5,7 +5,7 @@ import { type GameVote } from './api'
 import { styleMeta } from './styles'
 
 /** Carte « programme » du salon : style courant, jeux déjà joués, actions de l'hôte. */
-export function ProgrammeCard({ vote, isHost, hostName, busy, onNext, onChangeStyle, onStop, playedIds, pendingWinner, onLaunchWinner }: { vote: GameVote; isHost: boolean; hostName?: string; busy: boolean; onNext: () => void; onChangeStyle: () => void; onStop: () => void; playedIds: string[]; pendingWinner?: string | null; onLaunchWinner?: () => void }) {
+export function ProgrammeCard({ vote, isHost, hostName, busy, onNext, onChangeStyle, onStop, playedIds, pendingWinner, onLaunchWinner, pronosOpen }: { pronosOpen?: boolean; vote: GameVote; isHost: boolean; hostName?: string; busy: boolean; onNext: () => void; onChangeStyle: () => void; onStop: () => void; playedIds: string[]; pendingWinner?: string | null; onLaunchWinner?: () => void }) {
   const meta = styleMeta(vote.style)
   const open = vote.status !== 'closed'
   const winnerGame = pendingWinner ? getGame(pendingWinner) : undefined
@@ -22,7 +22,8 @@ export function ProgrammeCard({ vote, isHost, hostName, busy, onNext, onChangeSt
       {winnerGame && !isHost && <p className="text-lg font-bold">{hostName ?? 'L’hôte'} va lancer {winnerGame.name}…</p>}
       {isHost ? (
         <div className="flex flex-col gap-2">
-          {winnerGame && (
+          {winnerGame && pronosOpen && <p className="text-center text-lg font-bold">🎉 {winnerGame.emoji} {winnerGame.name} — ⬇ Lance la partie en bas</p>}
+          {winnerGame && !pronosOpen && (
             <Button size="lg" disabled={busy} onClick={onLaunchWinner}>
               🎉 {winnerGame.emoji} {winnerGame.name} a gagné — Lancer ▶
             </Button>
