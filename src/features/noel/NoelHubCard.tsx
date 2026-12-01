@@ -1,7 +1,9 @@
 import { motion } from 'framer-motion'
+import { PlayCircle } from 'lucide-react'
 import { useNavigate } from 'react-router'
 import { Button } from '@/components/ui/Button'
 import { useNoelState } from './api'
+import { useNoelIntro } from './intro'
 import { BandBar } from './BandGauge'
 import { Flakes, MissionList, StreakLine, hotteButtonLabel } from './NoelParts'
 
@@ -9,6 +11,7 @@ import { Flakes, MissionList, StreakLine, hotteButtonLabel } from './NoelParts'
 export function NoelHubCard() {
   const navigate = useNavigate()
   const { state: st } = useNoelState()
+  const replay = useNoelIntro((s) => s.replay)
   if (!st || (st.phase !== 'live' && st.phase !== 'over')) return null
   const todo = st.missions.filter((m) => !m.done).length
   return (
@@ -37,6 +40,9 @@ export function NoelHubCard() {
           <MissionList st={st} link />
           <Button size="lg" fullWidth onClick={() => navigate('/noel/hotte')}>
             {hotteButtonLabel(st)}
+          </Button>
+          <Button variant="ghost" fullWidth icon={<PlayCircle className="size-5" />} onClick={replay}>
+            Revoir la vidéo
           </Button>
         </div>
       )}
